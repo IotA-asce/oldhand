@@ -8,9 +8,8 @@ So Oldhand measures itself, in a form that is safe to hand to a stranger.
 
 ## What happens automatically
 
-Archive commands record one snapshot per day in `metrics/daily.jsonl` and
-moves on. It is pure SQL and a line count, it costs nothing noticeable, and it
-never raises: if it fails, your command still works.
+Archive commands record or update one snapshot per day in `metrics/daily.jsonl`
+after the command finishes. If the snapshot write fails, the command still works.
 Offline guides and setup previews do not need or create archive metrics.
 
 This is automatic on purpose. Daily metrics that depend on someone remembering
@@ -21,6 +20,7 @@ to run a command are not daily metrics.
 ```bash
 oldhand metrics          # today, at a glance
 oldhand metrics --full   # plus findability and eval, several hundred searches
+oldhand metrics --since 2026-11-01 --until 2026-11-14
 ```
 
 Historical example from 0.4.2 (the unreleased source clarifies these labels below):
@@ -40,19 +40,20 @@ oldhand 0.4.2   2026-09-15T00:59:42+05:30
   open rate          22% of returned records were opened
 ```
 
-Retrieval totals cover the **available retrieval log**, not an assumed complete
-lifetime or a selected observation window. They describe observed retrieval;
-they do not establish whether the archive improved task outcomes:
+Retrieval totals default to the **available retrieval log**. Supply both
+`--since` and `--until` in `YYYY-MM-DD` format to count only valid events
+within that inclusive window. Dates use each event's recorded calendar date.
+Archive shape and `--full` scores describe the current archive. Retrieval
+metrics describe observed activity.
 
 - **searches per day** near zero means nothing reaches for it, and ranking
   quality is then irrelevant;
 - **found nothing** above roughly 15% means queries and records are using
   different vocabulary;
-- **coverage** is the share of currently indexed records returned in the available
-  log. Missing retrieval evidence does not establish that a record is useless;
+- **coverage** is the share of currently indexed records returned in scope;
 - **distinct open rate** is the fraction of distinct returned records that also
-  have a show event in that log. It is not a per-search click-through rate and
-  does not prove that a particular result caused a later opening.
+  have a show event in scope. This measures distinct records, and it includes
+  direct opens by ID.
 
 The unreleased source prints exact empty-search and distinct-open numerators
 and denominators. Rates retain their precision in JSON; a nonzero rate smaller
@@ -62,10 +63,20 @@ prints `N/A`, while no searches yields a null rate in the snapshot.
 Read coverage patiently. Early on it only means "nobody has asked yet", which
 is why `oldhand usage` withholds its never-retrieved verdict until 50 searches.
 
+### Daily snapshot coverage
+
+Oldhand counts calendar days with a valid saved snapshot and lists gaps as
+unknown coverage. A gap can be an idle day or a day with incomplete history.
+An explicit range includes gaps at either end. With no range, coverage spans
+the earliest and latest saved snapshots. With no saved snapshots and no range,
+there is no known coverage period. The report reads saved history before the
+usual end-of-command update for today's date.
+
 ## Sharing it
 
 ```bash
 oldhand metrics --export mine.json
+oldhand metrics --since 2026-11-01 --until 2026-11-14 --export fortnight.json
 ```
 
 Then send the file. That is the whole protocol.
@@ -83,7 +94,7 @@ Counts, rates, percentiles and scores. Specifically:
 - eval scores, if you keep an eval set
 - Oldhand version, Python version, operating system name
 
-### Export versions and remaining scope
+### Export versions
 
 New snapshots use `schema: 2`, and new bundles use `metrics_schema: 2`. The
 additive retrieval fields are `zero_result_searches` and
@@ -93,9 +104,9 @@ exported history. Export does not rewrite old history to add missing counters.
 
 The additive provenance fields are `log_available`, `valid_events`,
 `malformed_events`, `blank_lines`, `first_event_date`, and `last_event_date`.
-Missing and present-but-empty logs are distinguished. Bounds are the earliest
-and latest accepted calendar-date prefixes, irrespective of file order; they
-are not timezone-normalized timestamps, a selected window, or lifetime bounds.
+Missing and present-but-empty logs are distinguished. Bounds use the earliest
+and latest accepted calendar-date prefixes in scope, regardless of file order
+or timezone offset.
 Date-only legacy events remain accepted. A valid event has search/show action,
 a real ISO calendar-date prefix, and a list of string returned IDs. Blank lines
 are separate from malformed JSON, non-object rows, unsupported actions and
@@ -103,9 +114,14 @@ invalid shapes/dates. Legacy rows with ignored extra fields are supported.
 No accepted events means null bounds, including an all-malformed log.
 The CLI prints these counts and bounds even when there were no searches.
 
-TODO for subsequent R2 slices: explicit observation-window filters and
-missing-snapshot coverage diagnostics. This slice does not claim complete log history or infer inactivity
-from missing snapshots.
+Bundles add `snapshot_coverage` with `start_date`, `end_date`, `calendar_days`,
+`snapshot_days`, `unknown_days` and inclusive `missing_ranges`. Dates and day
+totals that require an unknown period are null. When a range is requested,
+`history` contains only saved snapshots within it, and `days` counts those rows.
+`observation_window` records the requested dates and retrieval metrics computed
+from valid events in the window. `latest` retains current archive statistics and
+available-log totals. Its malformed and blank counts apply to the whole log
+because those rows have no reliable event date.
 
 ### What it never contains
 

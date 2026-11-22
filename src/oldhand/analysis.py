@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from . import __version__ as OLDHAND_VERSION
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 import json
@@ -254,11 +255,52 @@ def _percentiles(values: list[int]) -> dict:
     return {"min": v[0], "p50": at(0.5), "p90": at(0.9), "max": v[-1]}
 
 
-def collect_metrics(root: Path, full: bool = False) -> dict:
+@dataclass
+class _RetrievalTotals:
+    searches: int = 0
+    shows: int = 0
+    empty: int = 0
+    days: set[str] = field(default_factory=set)
+    returned: set[str] = field(default_factory=set)
+    opened: set[str] = field(default_factory=set)
+
+    def add(self, day: str, action: str, ids: list[str], record_ids: set[str]) -> None:
+        self.days.add(day)
+        if action == "search":
+            self.searches += 1
+            if not ids:
+                self.empty += 1
+            self.returned.update(i for i in ids if i in record_ids)
+        else:
+            self.shows += 1
+            self.opened.update(i for i in ids if i in record_ids)
+
+    def summary(self, total: int) -> dict:
+        returned = len(self.returned)
+        opened = len(self.opened & self.returned)
+        active_days = len(self.days)
+        return {
+            "valid_events": self.searches + self.shows,
+            "first_event_date": min(self.days, default=None),
+            "last_event_date": max(self.days, default=None),
+            "searches": self.searches,
+            "shows": self.shows,
+            "active_days": active_days,
+            "searches_per_active_day": round(self.searches / max(1, active_days), 1),
+            "zero_result_searches": self.empty,
+            "zero_result_rate": self.empty / self.searches if self.searches else None,
+            "distinct_records_returned": returned,
+            "distinct_records_opened": opened,
+            "coverage": returned / total if total else None,
+            "open_rate": opened / returned if returned else None,
+        }
+
+
+def collect_metrics(root: Path, full: bool = False, *,
+                    date_range: tuple[date, date] | None = None) -> dict:
     """Shape of the archive and how retrieval is going. No content, ever.
 
-    Every value here is a count, a rate, a percentile or a score. Nothing
-    identifies a record, a query, a topic, a collection or a person, because
+    Nothing identifies a record, a query, a topic, a collection or a person, because
     this is meant to be readable by someone who should not learn what the
     archive is about.
     """
@@ -314,12 +356,12 @@ def collect_metrics(root: Path, full: bool = False) -> dict:
 
     # Retrieval: aggregates only. Query text is never read into the snapshot.
     log = root / ".oldhand" / "retrieval.jsonl"
-    searches = shows = empty = 0
-    valid_events = malformed_events = blank_lines = 0
+    available = _RetrievalTotals()
+    selected = _RetrievalTotals() if date_range is not None else None
+    if date_range is not None:
+        start, end = (bound.isoformat() for bound in date_range)
+    malformed_events = blank_lines = 0
     log_available = log.exists()
-    returned: dict[str, int] = {}
-    opened: set[str] = set()
-    days: set[str] = set()
     if log_available:
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
@@ -348,37 +390,20 @@ def collect_metrics(root: Path, full: bool = False) -> dict:
             except ValueError:
                 malformed_events += 1
                 continue
-            valid_events += 1
-            days.add(at[:10])
-            if action == "search":
-                searches += 1
-                if not ids:
-                    empty += 1
-                for i in ids:
-                    if i in record_ids:
-                        returned[i] = returned.get(i, 0) + 1
-            else:
-                shows += 1
-                opened.update(i for i in ids if i in record_ids)
+            day = at[:10]
+            available.add(day, action, ids, record_ids)
+            if selected is not None and start <= day <= end:
+                selected.add(day, action, ids, record_ids)
     m["retrieval"] = {
         "log_available": log_available,
-        "valid_events": valid_events,
         "malformed_events": malformed_events,
         "blank_lines": blank_lines,
-        "first_event_date": min(days) if days else None,
-        "last_event_date": max(days) if days else None,
-        "searches": searches,
-        "shows": shows,
-        "active_days": len(days - {""}),
-        "searches_per_active_day": round(searches / max(1, len(days - {""})), 1),
-        "zero_result_searches": empty,
-        "zero_result_rate": empty / searches if searches else None,
-        "distinct_records_returned": len(returned),
-        "distinct_records_opened": len(opened & returned.keys()),
-        "coverage": len(returned) / total if total else None,
-        "open_rate": len(opened & returned.keys()) / len(returned)
-        if returned else None,
+        **available.summary(total),
     }
+    if selected is not None:
+        m["observation_window"] = {
+            "start_date": start, "end_date": end, "retrieval": selected.summary(total),
+        }
 
     if full:
         import io
@@ -435,7 +460,9 @@ METRICS_EXPORT_KEYS = {
     "distinct_records_returned", "coverage", "open_rate", "min", "p50", "p90",
     "zero_result_searches", "distinct_records_opened",
     "log_available", "valid_events", "malformed_events", "blank_lines",
-    "first_event_date", "last_event_date",
+    "first_event_date", "last_event_date", "observation_window", "snapshot_coverage",
+    "start_date", "end_date", "calendar_days", "snapshot_days", "unknown_days",
+    "missing_ranges",
     "max", "queries", "recall@1", "recall@3", "recall@5", "mrr",
 } | ENTRY_TYPES | STATUSES | IMPORTANCE | SCOPES | RISKS | DURABILITY | EVIDENCE
 
@@ -451,6 +478,7 @@ def _audit_export(bundle: dict) -> list[str]:
 
     allowed_enums = (ENTRY_TYPES | STATUSES | IMPORTANCE | SCOPES
                      | RISKS | DURABILITY | EVIDENCE)
+    supported_platforms = {"Darwin", "Linux", "Windows", platform.system()}
     offenders: list[str] = []
 
     def check(value, path: str) -> None:
@@ -473,7 +501,7 @@ def _audit_export(bundle: dict) -> list[str]:
             if leaf in ("captured_at", "exported_at") and re.fullmatch(
                     r"[\d]{4}-[\d]{2}-[\d]{2}[T\d:+\-.]*", value):
                 return
-            if leaf in ("first_event_date", "last_event_date") and re.fullmatch(
+            if leaf in ("first_event_date", "last_event_date", "start_date", "end_date") and re.fullmatch(
                     r"\d{4}-\d{2}-\d{2}", value):
                 try:
                     datetime.fromisoformat(value)
@@ -481,7 +509,7 @@ def _audit_export(bundle: dict) -> list[str]:
                     pass
                 else:
                     return
-            if leaf == "platform" and value == platform.system():
+            if leaf == "platform" and value in supported_platforms:
                 return
             if leaf == "contains" and value.startswith("counts, rates and scores only"):
                 return
@@ -560,7 +588,7 @@ def _canonical_metrics_history(rows: list[dict]) -> tuple[list[dict], int]:
     duplicates = 0
     for row in rows:
         instant = _metrics_time(row["captured_at"])
-        day = row["captured_at"][:10]
+        day = instant.date().isoformat()
         current = latest.get(day)
         if current is not None:
             duplicates += 1
@@ -617,11 +645,63 @@ def _format_metrics_rate(rate: float | None) -> str:
     return f"{rate:.2%}"
 
 
-def metrics(root: Path, full: bool, export: str | None) -> int:
-    """Show today's metrics, or bundle the history for sharing."""
-    if export:
-        path = _metrics_path(root)
-        out = Path(export)
+def _read_metrics_history(path: Path) -> list[dict]:
+    history = []
+    invalid_rows = 0
+    if path.exists():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                candidate = json.loads(line, parse_constant=_reject_json_constant)
+            except ValueError:
+                invalid_rows += 1
+                continue
+            if _is_metrics_snapshot(candidate):
+                history.append(candidate)
+            else:
+                invalid_rows += 1
+    if invalid_rows:
+        print(f"warning: ignored {invalid_rows} invalid metrics history row(s)",
+              file=sys.stderr)
+    history, duplicate_days = _canonical_metrics_history(history)
+    if duplicate_days:
+        print(f"warning: collapsed {duplicate_days} duplicate metrics day row(s)",
+              file=sys.stderr)
+    return history
+
+
+def _snapshot_coverage(days: list[date], date_range: tuple[date, date] | None) -> dict:
+    if date_range is None and not days:
+        return {
+            "start_date": None, "end_date": None, "calendar_days": None,
+            "snapshot_days": 0, "unknown_days": None, "missing_ranges": [],
+        }
+    start, end = date_range if date_range is not None else (days[0], days[-1])
+    calendar_days = (end - start).days + 1
+    # A sentinel after the end closes a trailing gap without walking each day.
+    next_day = start.toordinal()
+    missing_ranges = []
+    for ordinal in [*(day.toordinal() for day in days), end.toordinal() + 1]:
+        if next_day < ordinal:
+            missing_ranges.append({
+                "start_date": date.fromordinal(next_day).isoformat(),
+                "end_date": date.fromordinal(ordinal - 1).isoformat(),
+            })
+        next_day = ordinal + 1
+    return {
+        "start_date": start.isoformat(), "end_date": end.isoformat(),
+        "calendar_days": calendar_days, "snapshot_days": len(days),
+        "unknown_days": calendar_days - len(days), "missing_ranges": missing_ranges,
+    }
+
+
+def metrics(root: Path, full: bool, export: str | None, *,
+            date_range: tuple[date, date] | None = None) -> int:
+    """Show current metrics and snapshot coverage, or export them for sharing."""
+    path = _metrics_path(root)
+    out = Path(export) if export else None
+    if out is not None:
         try:
             same_source = out.resolve(strict=False) == path.resolve(strict=False)
             if out.exists() and path.exists():
@@ -634,29 +714,18 @@ def metrics(root: Path, full: bool, export: str | None) -> int:
             print("REFUSING TO WRITE: export destination is the daily metrics history.",
                   file=sys.stderr)
             return 1
-        history = []
-        invalid_history = 0
-        if path.exists():
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.strip():
-                    try:
-                        candidate = json.loads(
-                            line, parse_constant=_reject_json_constant)
-                    except ValueError:
-                        invalid_history += 1
-                        continue
-                    if _is_metrics_snapshot(candidate):
-                        history.append(candidate)
-                    else:
-                        invalid_history += 1
-        if invalid_history:
-            print(f"warning: ignored {invalid_history} invalid metrics history row(s)",
-                  file=sys.stderr)
-        history, duplicate_days = _canonical_metrics_history(history)
-        if duplicate_days:
-            print(f"warning: collapsed {duplicate_days} duplicate metrics day row(s)",
-                  file=sys.stderr)
-        latest = collect_metrics(root, full=full)
+
+    history = []
+    days = []
+    for row in _read_metrics_history(path):
+        day = _metrics_time(row["captured_at"]).date()
+        if date_range is None or date_range[0] <= day <= date_range[1]:
+            history.append(row)
+            days.append(day)
+    coverage = _snapshot_coverage(days, date_range)
+    latest = collect_metrics(root, full=full, date_range=date_range)
+    window = latest.pop("observation_window", None)
+    if out is not None:
         bundle = {
             "oldhand_version": OLDHAND_VERSION,
             "metrics_schema": 2,
@@ -666,7 +735,10 @@ def metrics(root: Path, full: bool, export: str | None) -> int:
             "days": len(history),
             "history": history,
             "latest": latest,
+            "snapshot_coverage": coverage,
         }
+        if window is not None:
+            bundle["observation_window"] = window
         offenders = _audit_export(bundle)
         if offenders:
             print("REFUSING TO WRITE: the bundle contains strings that are not",
@@ -697,7 +769,7 @@ def metrics(root: Path, full: bool, export: str | None) -> int:
         print("Oldhand and worth reporting on its own.")
         return 0
 
-    m = collect_metrics(root, full=full)
+    m = latest
     a, r = m["archive"], m["retrieval"]
     print(f"oldhand {m['oldhand_version']}   {m['captured_at']}")
     print()
@@ -711,10 +783,16 @@ def metrics(root: Path, full: bool, export: str | None) -> int:
     print(f"  critical share     {crit}/{a['records']} "
           f"({crit / a['records']:.0%})" if a["records"] else "")
     print()
-    print("  retrieval totals   available retrieval log; no date filter")
+    if window is None:
+        print("  retrieval totals   available retrieval log; no date filter")
+    else:
+        print(f"  retrieval window   {window['start_date']} to {window['end_date']} (inclusive)")
     print(f"  retrieval log      {'present' if r['log_available'] else 'missing'}; "
           f"{r['valid_events']} valid, {r['malformed_events']} malformed, "
-          f"{r['blank_lines']} blank")
+          f"{r['blank_lines']} blank" + (" (whole log)" if window is not None else ""))
+    if window is not None:
+        r = window["retrieval"]
+        print(f"  window events      {r['valid_events']} valid event(s)")
     bounds = (f"{r['first_event_date']} to {r['last_event_date']}"
               if r['first_event_date'] else "N/A")
     print(f"  observed dates     {bounds} (accepted event dates; not lifetime coverage)")
@@ -729,7 +807,22 @@ def metrics(root: Path, full: bool, export: str | None) -> int:
               f"({r['distinct_records_opened']}/{r['distinct_records_returned']} "
               "distinct returned records)")
     else:
-        print("  searches           none yet")
+        print("  searches           none in window" if window is not None
+              else "  searches           none yet")
+    if window is not None:
+        print(f"  shows              {r['shows']}")
+    print()
+    if coverage["calendar_days"] is None:
+        print("  snapshot coverage  no daily snapshots; coverage unknown")
+    else:
+        print(f"  snapshot coverage  {coverage['start_date']} to {coverage['end_date']}")
+        print(f"                     {coverage['snapshot_days']}/{coverage['calendar_days']} "
+              f"calendar days with a snapshot; {coverage['unknown_days']} unknown")
+        for gap in coverage["missing_ranges"]:
+            label = gap["start_date"]
+            if gap["start_date"] != gap["end_date"]:
+                label += f" to {gap['end_date']}"
+            print(f"  missing snapshot   {label}")
     if "findability" in m:
         print()
         if m["findability"] is None:

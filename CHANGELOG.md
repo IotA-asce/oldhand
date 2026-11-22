@@ -10,6 +10,8 @@ released versions.
 
 ### Added
 
+- Inclusive `oldhand metrics --since YYYY-MM-DD --until YYYY-MM-DD` reports
+  and exports, with missing daily snapshots marked as unknown coverage.
 - Metrics log existence, valid/malformed/blank row counts and observed date bounds,
   including empty and malformed-only logs, with content-free additive exports.
 

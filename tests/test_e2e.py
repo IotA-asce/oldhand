@@ -165,6 +165,101 @@ class CoreCliTests(E2ETestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertIn("N/A", result.stdout)
 
+    def test_metrics_date_range_exports_window_and_preserves_legacy_rows(self):
+        self.record("sample")
+        self.assertEqual(self.oldhand("rebuild").returncode, 0)
+        original_export = self.root / "original.json"
+        self.assertEqual(self.oldhand("metrics", "--export", str(original_export)).returncode, 0)
+        current = json.loads(original_export.read_text(encoding="utf-8"))["latest"]
+        legacy = dict(current, schema=1, captured_at="2026-09-17T23:00:00-07:00")
+        legacy.pop("oldhand_version")
+        legacy["lore_version"] = "0.4.3"
+        legacy["platform"] = "Windows"
+        legacy["retrieval"] = {
+            key: current["retrieval"][key] for key in (
+                "searches", "shows", "active_days", "searches_per_active_day",
+                "zero_result_rate", "distinct_records_returned", "coverage", "open_rate",
+            )
+        }
+        schema_two = dict(current, captured_at="2026-09-20T01:00:00+05:30")
+        outside = dict(current, captured_at="2026-09-21T00:00:00+00:00")
+        duplicate = dict(legacy, captured_at="2026-09-17T12:00:00-07:00")
+        history = self.archive / "metrics" / "daily.jsonl"
+        history.write_text(
+            "\n".join(json.dumps(row) for row in (schema_two, duplicate, outside, legacy))
+            + "\n", encoding="utf-8",
+        )
+        log = self.archive / ".oldhand" / "retrieval.jsonl"
+        events = [
+            {"action": "search", "at": "2026-09-16T23:59:59-07:00", "returned": ["sample"]},
+            {"action": "search", "at": "2026-09-17", "returned": []},
+            {"action": "search", "at": "2026-09-20T23:59:59-07:00",
+             "returned": ["sample"], "query": "private fixture text"},
+            {"action": "show", "at": "2026-09-21T00:00:00+05:30", "returned": ["sample"]},
+        ]
+        log.write_text("\n".join(map(json.dumps, events)) + "\ninvalid\n\n", encoding="utf-8")
+        window = ("--since", "2026-09-17", "--until", "2026-09-20")
+        export = self.root / "window.json"
+
+        result = self.oldhand("metrics", *window, "--export", str(export))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("collapsed 1 duplicate", result.stderr)
+        raw = export.read_text(encoding="utf-8")
+        bundle = json.loads(raw)
+        self.assertEqual(bundle["metrics_schema"], 2)
+        self.assertEqual(bundle["days"], 2)
+        self.assertEqual(bundle["history"], [legacy, schema_two])
+        self.assertEqual(bundle["latest"]["retrieval"]["searches"], 3)
+        self.assertEqual(bundle["latest"]["retrieval"]["malformed_events"], 1)
+        self.assertEqual(bundle["latest"]["retrieval"]["blank_lines"], 1)
+        scoped = bundle["observation_window"]["retrieval"]
+        self.assertEqual((scoped["searches"], scoped["shows"], scoped["active_days"]), (2, 0, 2))
+        self.assertEqual((scoped["zero_result_rate"], scoped["open_rate"]), (0.5, 0.0))
+        self.assertEqual((scoped["first_event_date"], scoped["last_event_date"]),
+                         ("2026-09-17", "2026-09-20"))
+        self.assertEqual(bundle["snapshot_coverage"], {
+            "start_date": "2026-09-17", "end_date": "2026-09-20", "calendar_days": 4,
+            "snapshot_days": 2, "unknown_days": 2,
+            "missing_ranges": [{"start_date": "2026-09-18", "end_date": "2026-09-19"}],
+        })
+        self.assertNotIn("private fixture text", raw)
+        self.assertNotIn('"sample"', raw)
+        stored = [json.loads(line) for line in history.read_text(encoding="utf-8").splitlines()]
+        for row in (legacy, schema_two, outside):
+            self.assertIn(row, stored)
+
+        result = self.oldhand("metrics", *window)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2/4 calendar days with a snapshot; 2 unknown", result.stdout)
+        self.assertIn("2026-09-18 to 2026-09-19", result.stdout)
+        self.assertIn("2 over 2 day(s)", result.stdout)
+
+    def test_metrics_date_range_validation_and_missing_coverage(self):
+        for bounds in (
+            ("--since", "2026-09-18"),
+            ("--since", "2026-09-18", "--until", "2026-09-17"),
+            ("--since", "2026-02-30", "--until", "2026-09-17"),
+            ("--since", "20260917", "--until", "2026-09-17"),
+        ):
+            with self.subTest(bounds=bounds):
+                result = self.oldhand("metrics", *bounds)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("error:", result.stderr)
+        self.assertFalse((self.archive / "metrics").exists())
+
+        unbounded = self.root / "unbounded.json"
+        result = self.oldhand("metrics", "--export", str(unbounded))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bundle = json.loads(unbounded.read_text(encoding="utf-8"))
+        self.assertNotIn("observation_window", bundle)
+        self.assertIsNone(bundle["snapshot_coverage"]["calendar_days"])
+        self.assertIsNone(bundle["snapshot_coverage"]["unknown_days"])
+
+        result = self.oldhand("metrics", "--since", "0001-01-01", "--until", "0001-01-01")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0/1 calendar days with a snapshot; 1 unknown", result.stdout)
+        self.assertIn("retrieval log      missing", result.stdout)
+
     def test_daily_metrics_include_each_completed_command(self):
         self.record("good")
         first = self.oldhand("search", "database")

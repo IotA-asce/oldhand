@@ -59,7 +59,7 @@ oldhand run-distill <run-id> <attempt-id> --title <text> --type <type> --importa
 oldhand doctor [--limit N]
 oldhand conflicts
 oldhand eval [--save <name>] [--against <name>]
-oldhand metrics [--full] [--export <path>]
+oldhand metrics [--full] [--export <path>] [--since YYYY-MM-DD --until YYYY-MM-DD]
 oldhand obsidian
 ```
 
@@ -431,16 +431,16 @@ and chronological first/last accepted calendar dates (null if none). Dates are
 recorded date prefixes, not timezone-normalized instants or lifetime coverage.
 Malformed dates/shapes are excluded visibly; date-only legacy events remain valid.
 These additive schema-2 fields preserve old history and the content-free export
-audit. Window filters and missing-snapshot coverage remain separate TODOs.
+audit.
 
-Any command appends one snapshot per day to `metrics/daily.jsonl`: pure SQL
-and a line count, silent, and never able to fail a command. Automatic because
-daily metrics that need someone to remember are not daily metrics.
+Archive commands upsert one snapshot per day in `metrics/daily.jsonl` after they
+finish. Snapshot recording failures do not fail the command.
 
 ```bash
 oldhand metrics                      # today
 oldhand metrics --full               # plus findability and eval
 oldhand metrics --export mine.json   # a bundle safe to share
+oldhand metrics --since 2026-11-01 --until 2026-11-14
 ```
 
 The export carries counts, rates, percentiles and scores, and never titles,
@@ -448,12 +448,14 @@ ids, paths, summaries, query text, topic names or collection names. Topic and
 collection names are excluded specifically because they describe products and
 team structure more precisely than almost anything else in an archive.
 
-The unreleased source labels retrieval totals as the available log with no date
-filter. Distinct open rate uses distinct returned records as its denominator;
-empty-search and open-rate numerators are explicit. Small nonzero rates print
-`<0.01%` when needed, and JSON retains precision. New snapshots and exports use
-schema 2 while schema-1 history remains readable and unchanged. See
-`METRICS.md` for the additive contract and remaining R2 scope.
+Both date options are required when specifying a range. Bounds are inclusive
+and use recorded calendar dates. Missing snapshot days are unknown coverage.
+Without date options, retrieval totals use the available log and snapshot
+coverage spans the saved history. An export adds `snapshot_coverage` and, if
+requested, `observation_window`. A range also filters `history`. The `latest`
+snapshot still describes the current archive and available log. Older schema-1
+history remains readable, and new snapshots and bundles use schema 2. See
+[`METRICS.md`](METRICS.md) for field details.
 
 This is enforced rather than promised: before writing, every string value in
 the bundle must be a version, an ISO date or timestamp, the platform name, a schema

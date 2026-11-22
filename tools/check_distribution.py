@@ -92,8 +92,19 @@ def main() -> int:
             raise RuntimeError("Installed wheel exported incorrect log provenance")
         if "private fixture query" in exported.read_text(encoding="utf-8"):
             raise RuntimeError("Installed metrics export leaked query content")
+        run("metrics", "--since", "2026-11-14", "--until", "2026-11-16",
+            "--export", str(exported))
+        metrics = json.loads(exported.read_text(encoding="utf-8"))
+        coverage = metrics["snapshot_coverage"]
+        window = metrics["observation_window"]["retrieval"]
+        if (window["searches"] != 1 or window["first_event_date"] != "2026-11-15"
+                or coverage["snapshot_days"] != 0 or coverage["unknown_days"] != 3
+                or coverage["missing_ranges"] != [
+                    {"start_date": "2026-11-14", "end_date": "2026-11-16"}
+                ]):
+            raise RuntimeError("Installed wheel exported incorrect metrics window or coverage")
         print("Installed wheel passed offline guide, create/find/retire, native console, "
-              "Unicode, Obsidian, and metrics provenance checks.")
+              "Unicode, Obsidian, and metrics window and provenance checks.")
     return 0
 
 

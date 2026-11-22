@@ -28,7 +28,7 @@ import sqlite3
 import sys
 import tempfile
 import traceback
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -268,6 +268,16 @@ def positive_int(value: str) -> int:
     return number
 
 
+def _metrics_date(value: str) -> date:
+    try:
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() == value:
+            return parsed
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected a calendar date in YYYY-MM-DD format")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="oldhand",
@@ -305,6 +315,10 @@ def main() -> int:
                        help="include findability and eval (slower)")
     p_met.add_argument("--export", metavar="FILE",
                        help="write the shareable bundle to FILE")
+    p_met.add_argument("--since", type=_metrics_date, metavar="YYYY-MM-DD",
+                       help="first day of the inclusive range (requires --until)")
+    p_met.add_argument("--until", type=_metrics_date, metavar="YYYY-MM-DD",
+                       help="last day of the inclusive range (requires --since)")
     sub.add_parser("obsidian", help="enable and refresh native Obsidian graph links")
     p_con = sub.add_parser("conflicts", help="find records that contradict each other")
     p_con.add_argument("--threshold", type=float, default=0.35,
@@ -528,6 +542,11 @@ def main() -> int:
     p_distill.add_argument("--json", dest="json_output", action="store_true")
 
     args = parser.parse_args()
+    if args.command == "metrics":
+        if (args.since is None) != (args.until is None):
+            p_met.error("--since and --until must be supplied together")
+        if args.since is not None and args.since > args.until:
+            p_met.error("--since must be on or before --until")
     _force_utf8_output()
     if args.command == "guide":
         print(render_guide(args.topic))
@@ -582,7 +601,8 @@ def _dispatch(args, root: Path) -> int:
     if args.command == "doctor":
         return doctor(root, args.limit)
     if args.command == "metrics":
-        return metrics(root, args.full, args.export)
+        date_range = (args.since, args.until) if args.since is not None else None
+        return metrics(root, args.full, args.export, date_range=date_range)
     if args.command == "obsidian":
         return obsidian(root)
     if args.command == "conflicts":
