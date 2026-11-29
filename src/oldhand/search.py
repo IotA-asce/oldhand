@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+import hashlib
 import json
 import re
 import sys
@@ -743,6 +744,10 @@ def _run_eval(root: Path, cases: list[dict]) -> list[dict]:
     return results
 
 
+def _eval_case_key(result: dict) -> str:
+    return json.dumps([result["q"], result["expect"]], separators=(",", ":"), ensure_ascii=True)
+
+
 def _eval_scores(results: list[dict]) -> dict:
     n = len(results) or 1
     out = {}
@@ -790,6 +795,8 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
         return 0
 
     results = _run_eval(root, cases)
+    case_lines = "\n".join(sorted(_eval_case_key(result) for result in results))
+    eval_set_sha256 = hashlib.sha256(case_lines.encode("ascii")).hexdigest()
     scores = _eval_scores(results)
 
     # Attribute each query to the collection its ANSWER lives in, so a total
@@ -813,7 +820,16 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
                   file=sys.stderr)
             return 1
         prior = json.loads(ap.read_text(encoding="utf-8"))
-        prior_ranks = {r["q"]: r["rank"] for r in prior["results"]}
+        saved_digest = prior.get("eval_set_sha256")
+        if saved_digest is None:
+            print(f"Evaluation-set provenance is unknown for '{against}'. "
+                  "Interpret this legacy comparison with care.", file=sys.stderr)
+        elif saved_digest != eval_set_sha256:
+            print(f"The evaluation set differs from '{against}'. "
+                  "Save a fresh baseline before comparing ranks.", file=sys.stderr)
+            return 1
+        comparison_key = _eval_case_key if saved_digest is not None else lambda r: r["q"]
+        prior_ranks = {comparison_key(r): r["rank"] for r in prior["results"]}
 
     print(f"{'rank':>5}  {'was':>4}  query")
     regressions = 0
@@ -822,7 +838,7 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
         shown = str(rank) if rank else "-"
         was = ""
         if prior:
-            pr = prior_ranks.get(r["q"])
+            pr = prior_ranks.get(comparison_key(r))
             if pr is not None:
                 was = str(pr) if pr else "-"
                 worse = (pr and rank and rank > pr) or (pr and not rank)
@@ -862,7 +878,8 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(
             {"saved_at": datetime.now().astimezone().replace(microsecond=0).isoformat(),
-             "scores": scores, "results": results}, indent=2), encoding="utf-8")
+             "eval_set_sha256": eval_set_sha256, "scores": scores, "results": results},
+            indent=2), encoding="utf-8")
         print(f"\nSaved as '{save}'. Compare later with: oldhand eval --against {save}")
 
     return 1 if (prior and regressions) else 0

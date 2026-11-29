@@ -571,6 +571,18 @@ It reports recall@1/3/5 and MRR, marks queries that ranked worse than the
 saved run with `!`, and exits non-zero when anything regressed, so it works as
 a CI gate.
 
+Saved runs include `eval_set_sha256`, a SHA-256 fingerprint of the questions
+and their expected record IDs. JSON formatting, line endings, comments and
+row order do not affect it. A single expected ID has the same fingerprint
+whether written as a string or a one-element list. Expected-ID order within
+each row and duplicate rows are preserved.
+
+A changed fingerprint exits with status 1 before reporting deltas or saving
+over the baseline. Use a new baseline when the questions or expected answers
+change. Older saved runs remain comparable with a warning that their
+evaluation-set provenance is unknown. The fingerprint covers the evaluation set.
+Corpus and ranker identity are not recorded by this command.
+
 With more than one collection it also reports a per-collection breakdown.
 Read that rather than the total: an archive can average 70% while one
 collection sits at 50% and another at 88%, and the average sends you to tune

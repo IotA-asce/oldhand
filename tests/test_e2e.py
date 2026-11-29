@@ -52,6 +52,70 @@ class E2ETestCase(unittest.TestCase):
         return path
 
 
+class EvalCliTests(E2ETestCase):
+    def setUp(self):
+        super().setUp()
+        self.target = self.record("gateway")
+        self.record("searchable")
+        self.assertEqual(self.oldhand("rebuild").returncode, 0)
+        self.queries = self.archive / "eval/queries.jsonl"
+        self.queries.parent.mkdir()
+        self.baseline = self.archive / "eval/runs/baseline.json"
+
+    def save_baseline(self):
+        result = self.oldhand("eval", "--save", "baseline")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(self.baseline.read_text(encoding="utf-8"))
+
+    def test_equivalent_set_survives_reordering_and_formatting(self):
+        self.queries.write_text(
+            '{"q":"gateway","expect":["absent"]}\n'
+            '{"q":"gateway","expect":"gateway"}\n', encoding="utf-8")
+        baseline = self.save_baseline()
+        self.assertRegex(baseline["eval_set_sha256"], r"^[0-9a-f]{64}$")
+
+        self.queries.write_bytes(
+            b'# comment\r\n{ "expect": ["gateway"], "q": "gateway" }\r\n'
+            b'\r\n{ "q": "gateway", "expect": ["absent"] }\r\n')
+        result = self.oldhand("eval", "--against", "baseline", "--save", "reordered")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("vs 'baseline'", result.stdout)
+        saved = json.loads(self.baseline.with_name("reordered.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["eval_set_sha256"], baseline["eval_set_sha256"])
+        self.assertFalse((self.archive / ".oldhand/retrieval.jsonl").exists())
+
+    def test_changed_questions_and_answer_keys_block_comparison(self):
+        self.queries.write_text('{"q":"gateway","expect":"gateway"}\n', encoding="utf-8")
+        self.save_baseline()
+        original = self.baseline.read_bytes()
+        for case in ({"q": "searchable", "expect": "gateway"},
+                     {"q": "gateway", "expect": "searchable"}):
+            with self.subTest(case=case):
+                self.queries.write_text(json.dumps(case) + "\n", encoding="utf-8")
+                result = self.oldhand("eval", "--against", "baseline", "--save", "baseline")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("evaluation set differs", result.stderr.lower())
+                self.assertNotIn("vs 'baseline'", result.stdout)
+                self.assertEqual(self.baseline.read_bytes(), original)
+
+    def test_matching_and_legacy_sets_still_report_regressions(self):
+        self.queries.write_text('{"q":"gateway","expect":"gateway"}\n', encoding="utf-8")
+        baseline = self.save_baseline()
+        self.target.unlink()
+        self.assertEqual(self.oldhand("rebuild").returncode, 0)
+        result = self.oldhand("eval", "--against", "baseline")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("ranked worse", result.stdout)
+        self.assertNotIn("unknown", result.stderr.lower())
+
+        baseline.pop("eval_set_sha256")
+        self.baseline.write_text(json.dumps(baseline), encoding="utf-8")
+        legacy = self.oldhand("eval", "--against", "baseline")
+        self.assertEqual(legacy.returncode, 1, legacy.stderr)
+        self.assertIn("evaluation-set provenance is unknown", legacy.stderr.lower())
+        self.assertIn("ranked worse", legacy.stdout)
+
+
 class ObsidianCliTests(E2ETestCase):
     def test_obsidian_stays_current_through_authoring_commands(self):
         from oldhand.records import parse_record
