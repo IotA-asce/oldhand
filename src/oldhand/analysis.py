@@ -20,6 +20,10 @@ from .constants import (
     DURABILITY_BOOST,
     ENTRY_TYPES,
     EVIDENCE,
+    FEEDBACK_CHANGED_TASK,
+    FEEDBACK_JUDGES,
+    FEEDBACK_LABELS,
+    FEEDBACK_SUFFICIENCY,
     IMPORTANCE,
     IMPORTANCE_BOOST,
     MAX_METADATA_BOOST,
@@ -32,6 +36,7 @@ from .constants import (
     TEXT_WEIGHT,
     TYPE_DIRS,
 )
+from .feedback import summarize_feedback
 from .workspace import _atomic_write, archive_lock, schema_path
 from .records import check_anchor_drift, is_expired
 from .validation import validate_records
@@ -373,16 +378,57 @@ class _RetrievalTotals:
     days: set[str] = field(default_factory=set)
     returned: set[str] = field(default_factory=set)
     opened: set[str] = field(default_factory=set)
+    search_output_tokens: int = 0
+    show_output_tokens: int = 0
+    events_with_output_tokens: int = 0
+    events_without_output_tokens: int = 0
+    budgeted_events: int = 0
+    truncated_events: int = 0
+    partial_shows: int = 0
+    attributed_shows: int = 0
 
-    def add(self, day: str, action: str, ids: list[str], record_ids: set[str]) -> None:
+    def add(
+        self,
+        day: str,
+        action: str,
+        ids: list[str],
+        record_ids: set[str],
+        *,
+        output_tokens: Any = None,
+        budget: Any = None,
+        truncated: Any = False,
+        partial: Any = False,
+        from_event_id: Any = None,
+    ) -> None:
         self.days.add(day)
+        has_tok = (
+            isinstance(output_tokens, int)
+            and not isinstance(output_tokens, bool)
+            and output_tokens >= 0
+        )
+        if has_tok:
+            self.events_with_output_tokens += 1
+        else:
+            self.events_without_output_tokens += 1
+        if isinstance(budget, int) and not isinstance(budget, bool) and budget > 0:
+            self.budgeted_events += 1
+        if truncated is True:
+            self.truncated_events += 1
         if action == "search":
             self.searches += 1
+            if has_tok:
+                self.search_output_tokens += output_tokens
             if not ids:
                 self.empty += 1
             self.returned.update(i for i in ids if i in record_ids)
         else:
             self.shows += 1
+            if has_tok:
+                self.show_output_tokens += output_tokens
+            if partial is True:
+                self.partial_shows += 1
+            if isinstance(from_event_id, str) and from_event_id:
+                self.attributed_shows += 1
             self.opened.update(i for i in ids if i in record_ids)
 
     def summary(self, total: int) -> dict:
@@ -403,6 +449,15 @@ class _RetrievalTotals:
             "distinct_records_opened": opened,
             "coverage": returned / total if total else None,
             "open_rate": opened / returned if returned else None,
+            "search_output_tokens": self.search_output_tokens,
+            "show_output_tokens": self.show_output_tokens,
+            "total_output_tokens": self.search_output_tokens + self.show_output_tokens,
+            "events_with_output_tokens": self.events_with_output_tokens,
+            "events_without_output_tokens": self.events_without_output_tokens,
+            "budgeted_events": self.budgeted_events,
+            "truncated_events": self.truncated_events,
+            "partial_shows": self.partial_shows,
+            "attributed_shows": self.attributed_shows,
         }
 
 
@@ -501,18 +556,27 @@ def collect_metrics(root: Path, full: bool = False, *,
                 malformed_events += 1
                 continue
             day = at[:10]
-            available.add(day, action, ids, record_ids)
+            event_kwargs = {
+                "output_tokens": rec.get("output_tokens"),
+                "budget": rec.get("budget"),
+                "truncated": rec.get("truncated"),
+                "partial": rec.get("partial"),
+                "from_event_id": rec.get("from_event_id"),
+            }
+            available.add(day, action, ids, record_ids, **event_kwargs)
             if selected is not None and start <= day <= end:
-                selected.add(day, action, ids, record_ids)
+                selected.add(day, action, ids, record_ids, **event_kwargs)
     m["retrieval"] = {
         "log_available": log_available,
         "malformed_events": malformed_events,
         "blank_lines": blank_lines,
         **available.summary(total),
     }
+    m["feedback"] = summarize_feedback(root)
     if selected is not None:
         m["observation_window"] = {
             "start_date": start, "end_date": end, "retrieval": selected.summary(total),
+            "feedback": summarize_feedback(root, date_range=date_range),
         }
 
     if full:
@@ -569,12 +633,19 @@ METRICS_EXPORT_KEYS = {
     "shows", "active_days", "searches_per_active_day", "zero_result_rate",
     "distinct_records_returned", "coverage", "open_rate", "min", "p50", "p90",
     "zero_result_searches", "distinct_records_opened",
+    "search_output_tokens", "show_output_tokens", "total_output_tokens",
+    "events_with_output_tokens", "events_without_output_tokens",
+    "budgeted_events", "truncated_events", "partial_shows", "attributed_shows",
     "log_available", "valid_events", "malformed_events", "blank_lines",
     "first_event_date", "last_event_date", "observation_window", "snapshot_coverage",
     "start_date", "end_date", "calendar_days", "snapshot_days", "unknown_days",
     "missing_ranges",
+    "feedback", "raw_events", "judgments", "corrections", "useful_rate",
+    "by_label", "by_sufficiency", "by_changed_task", "by_judge",
     "max", "queries", "recall@1", "recall@3", "recall@5", "mrr",
-} | ENTRY_TYPES | STATUSES | IMPORTANCE | SCOPES | RISKS | DURABILITY | EVIDENCE
+} | ENTRY_TYPES | STATUSES | IMPORTANCE | SCOPES | RISKS | DURABILITY | EVIDENCE | (
+    FEEDBACK_LABELS | FEEDBACK_SUFFICIENCY | FEEDBACK_CHANGED_TASK | FEEDBACK_JUDGES
+)
 
 
 def _audit_export(bundle: dict) -> list[str]:
@@ -586,8 +657,10 @@ def _audit_export(bundle: dict) -> list[str]:
     """
     import platform
 
-    allowed_enums = (ENTRY_TYPES | STATUSES | IMPORTANCE | SCOPES
-                     | RISKS | DURABILITY | EVIDENCE)
+    allowed_enums = (
+        ENTRY_TYPES | STATUSES | IMPORTANCE | SCOPES | RISKS | DURABILITY | EVIDENCE
+        | FEEDBACK_LABELS | FEEDBACK_SUFFICIENCY | FEEDBACK_CHANGED_TASK | FEEDBACK_JUDGES
+    )
     supported_platforms = {"Darwin", "Linux", "Windows", platform.system()}
     offenders: list[str] = []
 
@@ -922,6 +995,34 @@ def metrics(root: Path, full: bool, export: str | None, *,
               else "  searches           none yet")
     if window is not None:
         print(f"  shows              {r['shows']}")
+    if r.get("events_with_output_tokens"):
+        print(
+            f"  rendered output    ~{r['total_output_tokens']} tokens "
+            f"({r['search_output_tokens']} search, {r['show_output_tokens']} show; "
+            f"{r['events_without_output_tokens']} legacy unknown)"
+        )
+    elif r.get("events_without_output_tokens"):
+        print(
+            f"  rendered output    unknown "
+            f"({r['events_without_output_tokens']} legacy event(s) without output_tokens)"
+        )
+    if r.get("budgeted_events") or r.get("partial_shows") or r.get("attributed_shows"):
+        print(
+            f"  retrieval controls {r.get('budgeted_events', 0)} budgeted "
+            f"({r.get('truncated_events', 0)} truncated), "
+            f"{r.get('partial_shows', 0)} partial show(s), "
+            f"{r.get('attributed_shows', 0)} attributed"
+        )
+    fb = (window.get("feedback") if window is not None else None) or m.get("feedback")
+    if isinstance(fb, dict):
+        if fb.get("judgments"):
+            print(
+                f"  feedback           {fb['judgments']} judgment(s), "
+                f"{_format_metrics_rate(fb.get('useful_rate'))} useful "
+                f"({fb.get('corrections', 0)} correction(s))"
+            )
+        else:
+            print("  feedback           none recorded yet")
     print()
     if coverage["calendar_days"] is None:
         print("  snapshot coverage  no daily snapshots; coverage unknown")

@@ -28,12 +28,48 @@ from .constants import (
     SECTION_PENALTY,
     STATUS_BOOST,
     TEXT_WEIGHT,
+    TOKENIZER_SIGNATURE,
     TOPIC_BOOST_CAP,
     TOPIC_BOOST_PER_HIT,
 )
 from .records import check_anchor_drift, extract_sections, is_expired
 from .workspace import display_path
-from .indexing import ensure_db, log_retrieval, token_estimate, warn_index_state
+from .indexing import (
+    ensure_db,
+    find_recent_search_event,
+    log_retrieval,
+    new_event_id,
+    token_estimate,
+    warn_index_state,
+)
+
+
+def _truncate_to_chars(text: str, max_chars: int, suffix: str = "...") -> tuple[str, bool]:
+    """Deterministically clip text to at most `max_chars` characters."""
+    if len(text) <= max_chars:
+        return text, False
+    if max_chars <= 0:
+        return "", True
+    if max_chars <= len(suffix):
+        return text[:max_chars], True
+    cut = max_chars - len(suffix)
+    min_word_cut = int(cut * 0.8)
+    space_idx = text.rfind(" ", min_word_cut, cut)
+    if space_idx > min_word_cut:
+        cut = space_idx
+    clipped = text[:cut].rstrip()
+    return (clipped + suffix)[:max_chars], True
+
+
+def _finalize_budget_json(payload: dict[str, Any]) -> str:
+    """Serialize JSON payload with stabilized `output_tokens`."""
+    payload["output_tokens"] = token_estimate(json.dumps(payload, ensure_ascii=False, indent=2))
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+    tok = token_estimate(rendered)
+    if tok != payload["output_tokens"]:
+        payload["output_tokens"] = tok
+        rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+    return rendered
 
 
 def fts_query(text: str) -> tuple[str, set[str]]:
@@ -148,11 +184,58 @@ def _expand_active_neighbors(
     return list(neighbor_best.values())
 
 
+def _search_filters_payload(
+    history: bool, scope: str | None, collection: str | None,
+    entry_type: str | None, topic: str | None,
+    status: str | None, importance: str | None,
+) -> dict[str, Any]:
+    return {
+        "history": history, "scope": scope, "collection": collection,
+        "type": entry_type, "topic": topic, "status": status,
+        "importance": importance,
+    }
+
+
+def _render_search_text_item(
+    idx: int, score: float, hard: bool, r: Any, via_graph: dict[str, str] | None,
+    multi: bool, contradictions: list[dict[str, str]],
+    related_context: list[dict[str, str]], max_summary_chars: int | None = 360,
+) -> str:
+    marker = " !" if hard else ""
+    expired_tag = " | EXPIRED" if is_expired(r["expires_at"]) else ""
+    via_tag = (
+        f" [via {via_graph['relation']} {via_graph['from_id']}]"
+        if via_graph is not None else ""
+    )
+    lines = [
+        f"{idx}. [{r['importance'].upper()} | {r['status']}{expired_tag} | {r['evidence']}]"
+        f"{marker} {r['title']}{via_tag}",
+        f"   id: {r['id']}",
+    ]
+    location = f"{r['collection_name']}/{r['path']}" if multi else r["path"]
+    lines.append(f"   path: {location}")
+    lines.append(
+        f"   scope={r['scope']} risk={r['risk']} durability={r['durability']} "
+        f"~{r['token_estimate']} tokens score={score:.0f}"
+    )
+    for c_item in contradictions:
+        lines.append(f"   WARNING: contradicts {c_item['id']} ({c_item['title']})")
+    for rc in related_context[:3]:
+        lines.append(f"   related: {rc['relation']} {rc['id']} ({rc['title']})")
+    if max_summary_chars is None or max_summary_chars > 0:
+        summary = " ".join(str(r["summary"]).split())
+        if max_summary_chars is not None and len(summary) > max_summary_chars:
+            summary, _ = _truncate_to_chars(summary, max_summary_chars)
+        lines.append(f"   {summary}")
+    return "\n".join(lines)
+
+
 def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
            collection: str | None, log: bool = True,
            entry_type: str | None = None, topic: str | None = None,
            json_output: bool = False, status: str | None = None,
-           importance: str | None = None, expand: bool = False) -> int:
+           importance: str | None = None, expand: bool = False,
+           budget: int | None = None) -> int:
     """Ranked search. `log=False` for internal callers.
 
     The retrieval log answers which records real work retrieves. `doctor` and
@@ -266,27 +349,98 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
             ntopics = con.execute(
                 f"SELECT COUNT(DISTINCT t.topic_key) n {topic_base}", filter_params
             ).fetchone()["n"]
+            event_id = new_event_id() if log else None
+            truncated = False
             if json_output:
-                print(json.dumps({
+                payload: dict[str, Any] = {
                     "query": query,
-                    "filters": {
-                        "history": history, "scope": scope, "collection": collection,
-                        "type": entry_type, "topic": topic, "status": status,
-                        "importance": importance,
-                    },
+                    "filters": _search_filters_payload(
+                        history, scope, collection, entry_type, topic, status, importance
+                    ),
                     "count": 0,
                     "searched": total,
                     "suggested_topics": topics,
                     "results": [],
-                }, ensure_ascii=False, indent=2))
+                }
+                if event_id is not None:
+                    payload["event_id"] = event_id
+                if budget is None:
+                    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+                else:
+                    payload["budget"] = budget
+                    payload["truncated"] = False
+                    payload["budget_exceeded"] = False
+                    rendered = _finalize_budget_json(payload)
+                    if token_estimate(rendered) > budget:
+                        truncated = True
+                        kept_topics = list(topics)
+                        while kept_topics and token_estimate(rendered) > budget:
+                            kept_topics.pop()
+                            payload["suggested_topics"] = kept_topics
+                            payload["truncated"] = True
+                            rendered = _finalize_budget_json(payload)
+                        if token_estimate(rendered) > budget:
+                            minimal_empty: dict[str, Any] = {
+                                "query": query,
+                                "count": 0,
+                                "searched": total,
+                                "results": [],
+                                "budget": budget,
+                                "truncated": True,
+                                "budget_exceeded": False,
+                                "notice": "Suggested topics omitted to stay within --budget.",
+                            }
+                            if event_id is not None:
+                                minimal_empty["event_id"] = event_id
+                            rendered = _finalize_budget_json(minimal_empty)
+                            if token_estimate(rendered) > budget:
+                                minimal_empty["budget_exceeded"] = True
+                                rendered = _finalize_budget_json(minimal_empty)
+                print(rendered)
             else:
-                print(f"No matching record. Searched {total} record(s).")
+                lines = [f"No matching record. Searched {total} record(s)."]
                 if topics:
                     more = f", +{ntopics - len(topics)} more" if ntopics > len(topics) else ""
-                    print(f"Busiest topics: {', '.join(topics)}{more}")
-                    print("If the answer should exist, retry using the archive's own terms.")
+                    lines.append(f"Busiest topics: {', '.join(topics)}{more}")
+                    lines.append("If the answer should exist, retry using the archive's own terms.")
+                rendered = "\n".join(lines)
+                if budget is not None and token_estimate(rendered) > budget:
+                    truncated = True
+                    trimmed_topics = list(topics)
+                    while trimmed_topics:
+                        trimmed_topics.pop()
+                        candidate_lines = [f"No matching record. Searched {total} record(s)."]
+                        if trimmed_topics:
+                            candidate_lines.append(f"Busiest topics: {', '.join(trimmed_topics)}")
+                        candidate_lines.append(
+                            f"[TRUNCATED: omitted remaining suggested topics to fit ~{budget} token budget]"
+                        )
+                        candidate = "\n".join(candidate_lines)
+                        if token_estimate(candidate) <= budget:
+                            rendered = candidate
+                            break
+                    else:
+                        minimal_text = (
+                            f"No matching record. Searched {total} record(s).\n"
+                            f"[TRUNCATED: omitted topics within ~{budget} token budget]"
+                        )
+                        if token_estimate(minimal_text) <= budget:
+                            rendered = minimal_text
+                        else:
+                            rendered = (
+                                f"No matching record. Searched {total} record(s).\n"
+                                f"[BUDGET EXCEEDED: budget ~{budget} tokens]"
+                            )
+                print(rendered)
             if log:
-                log_retrieval(root, "search", query, [])
+                log_retrieval(
+                    root, "search", query, [],
+                    event_id=event_id,
+                    output_tokens=token_estimate(rendered),
+                    budget=budget,
+                    truncated=truncated,
+                    partial=False,
+                )
             return 0
 
         # Saturation transform over raw BM25 strength (-bm25 > 0) keeps scores
@@ -360,9 +514,12 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
         final_ranked = expanded_entries[:limit]
 
         multi = con.execute("SELECT COUNT(*) c FROM collections").fetchone()["c"] > 1
+        event_id = new_event_id() if log else None
+        truncated = False
+        included_ids: list[str] = []
 
         if json_output:
-            results = []
+            all_results = []
             for score, hard, r, via_graph in final_ranked:
                 topics = [row["display_name"] for row in con.execute(
                     """SELECT t.display_name FROM topics t
@@ -387,48 +544,168 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 }
                 if via_graph is not None:
                     entry_payload["via_graph"] = via_graph
-                results.append(entry_payload)
-            print(json.dumps({
-                "query": query,
-                "filters": {
-                    "history": history, "scope": scope, "collection": collection,
-                    "type": entry_type, "topic": topic, "status": status,
-                    "importance": importance,
-                },
-                "count": len(results),
-                "results": results,
-            }, ensure_ascii=False, indent=2))
+                all_results.append(entry_payload)
+
+            filters_payload = _search_filters_payload(
+                history, scope, collection, entry_type, topic, status, importance
+            )
+            if budget is None:
+                payload = {
+                    "query": query,
+                    "filters": filters_payload,
+                    "count": len(all_results),
+                    "results": all_results,
+                }
+                if event_id is not None:
+                    payload["event_id"] = event_id
+                rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+                included_ids = [str(item["id"]) for item in all_results]
+            else:
+                kept: list[dict[str, Any]] = []
+                for idx in range(len(all_results), 0, -1):
+                    cand_items = all_results[:idx]
+                    omitted = len(all_results) - len(cand_items)
+                    cand_payload: dict[str, Any] = {
+                        "query": query,
+                        "filters": filters_payload,
+                        "count": len(cand_items),
+                        "budget": budget,
+                        "truncated": omitted > 0,
+                        "budget_exceeded": False,
+                        "omitted_results": omitted,
+                        "results": cand_items,
+                    }
+                    if event_id is not None:
+                        cand_payload["event_id"] = event_id
+                    cand_rendered = _finalize_budget_json(cand_payload)
+                    if token_estimate(cand_rendered) <= budget:
+                        kept = cand_items
+                        truncated = omitted > 0
+                        rendered = cand_rendered
+                        break
+                else:
+                    # Try fitting the top result with a clipped summary.
+                    first_clipped = dict(all_results[0])
+                    full_sum = str(first_clipped["summary"])
+                    fitted_summary = False
+                    for sum_len in (200, 120, 60, 0):
+                        if sum_len == 0:
+                            first_clipped["summary"] = ""
+                        else:
+                            first_clipped["summary"], _ = _truncate_to_chars(full_sum, sum_len)
+                        first_clipped["summary_truncated"] = True
+                        omitted = len(all_results) - 1
+                        cand_payload = {
+                            "query": query,
+                            "filters": filters_payload,
+                            "count": 1,
+                            "budget": budget,
+                            "truncated": True,
+                            "budget_exceeded": False,
+                            "omitted_results": omitted,
+                            "results": [first_clipped],
+                        }
+                        if event_id is not None:
+                            cand_payload["event_id"] = event_id
+                        cand_rendered = _finalize_budget_json(cand_payload)
+                        if token_estimate(cand_rendered) <= budget:
+                            kept = [first_clipped]
+                            truncated = True
+                            rendered = cand_rendered
+                            fitted_summary = True
+                            break
+                    if not fitted_summary:
+                        truncated = True
+                        minimal_search: dict[str, Any] = {
+                            "query": query,
+                            "count": 0,
+                            "budget": budget,
+                            "truncated": True,
+                            "budget_exceeded": True,
+                            "omitted_results": len(all_results),
+                            "top_match_id": all_results[0]["id"],
+                            "notice": "Output budget too small to include results; raise --budget or narrow query.",
+                            "results": [],
+                        }
+                        if event_id is not None:
+                            minimal_search["event_id"] = event_id
+                        rendered = _finalize_budget_json(minimal_search)
+                included_ids = [str(item["id"]) for item in kept]
+            print(rendered)
         else:
+            rendered_blocks: list[str] = []
             for i, (score, hard, r, via_graph) in enumerate(final_ranked, 1):
-                marker = " !" if hard else ""
-                expired_tag = " | EXPIRED" if is_expired(r["expires_at"]) else ""
-                via_tag = (
-                    f" [via {via_graph['relation']} {via_graph['from_id']}]"
-                    if via_graph is not None else ""
-                )
-                print(
-                    f"{i}. [{r['importance'].upper()} | {r['status']}{expired_tag} | {r['evidence']}]"
-                    f"{marker} {r['title']}{via_tag}"
-                )
-                print(f"   id: {r['id']}")
-                location = f"{r['collection_name']}/{r['path']}" if multi else r["path"]
-                print(f"   path: {location}")
-                print(
-                    f"   scope={r['scope']} risk={r['risk']} durability={r['durability']} "
-                    f"~{r['token_estimate']} tokens score={score:.0f}"
-                )
                 contradictions, related_context = _record_graph_context(con, str(r["id"]))
-                for c_item in contradictions:
-                    print(f"   WARNING: contradicts {c_item['id']} ({c_item['title']})")
-                for rc in related_context[:3]:
-                    print(f"   related: {rc['relation']} {rc['id']} ({rc['title']})")
-                summary = " ".join(str(r["summary"]).split())
-                if len(summary) > 360:
-                    summary = summary[:357] + "..."
-                print(f"   {summary}")
-                print()
+                rendered_blocks.append(
+                    _render_search_text_item(
+                        i, score, hard, r, via_graph, multi,
+                        contradictions, related_context, max_summary_chars=360,
+                    )
+                )
+
+            if budget is None:
+                rendered = "\n\n".join(rendered_blocks) + "\n"
+                included_ids = [str(r["id"]) for _, _, r, _ in final_ranked]
+                print(rendered)
+            else:
+                kept_indices: list[int] = []
+                chosen_text = ""
+                for count in range(len(rendered_blocks), 0, -1):
+                    omitted = len(rendered_blocks) - count
+                    body_text = "\n\n".join(rendered_blocks[:count])
+                    if omitted > 0:
+                        footer = (
+                            f"\n\n[TRUNCATED: showed {count} of {len(rendered_blocks)} "
+                            f"match(es) within ~{budget} token budget; omit --budget or raise it]"
+                        )
+                        cand_text = body_text + footer
+                    else:
+                        cand_text = body_text
+                    if token_estimate(cand_text) <= budget:
+                        kept_indices = list(range(count))
+                        truncated = omitted > 0
+                        chosen_text = cand_text
+                        break
+                else:
+                    # Try top result with shorter/omitted summary before failing budget.
+                    score, hard, first_r, via_graph = final_ranked[0]
+                    c_items, rc_items = _record_graph_context(con, str(first_r["id"]))
+                    omitted = len(rendered_blocks) - 1
+                    fitted_text = False
+                    for sum_len in (160, 80, 0):
+                        short_block = _render_search_text_item(
+                            1, score, hard, first_r, via_graph, multi,
+                            c_items, rc_items, max_summary_chars=sum_len,
+                        )
+                        footer = (
+                            f"\n\n[TRUNCATED: summary clipped, showed 1 of {len(rendered_blocks)} "
+                            f"match(es) within ~{budget} token budget]"
+                        )
+                        cand_text = short_block + footer
+                        if token_estimate(cand_text) <= budget:
+                            kept_indices = [0]
+                            truncated = True
+                            chosen_text = cand_text
+                            fitted_text = True
+                            break
+                    if not fitted_text:
+                        truncated = True
+                        chosen_text = (
+                            f"[BUDGET EXCEEDED: budget ~{budget} tokens is too small; "
+                            f"top match id: {first_r['id']} ({len(rendered_blocks)} omitted)]"
+                        )
+                rendered = chosen_text
+                included_ids = [str(final_ranked[idx][2]["id"]) for idx in kept_indices]
+                print(rendered)
         if log:
-            log_retrieval(root, "search", query, [str(r["id"]) for _, _, r, _ in final_ranked])
+            log_retrieval(
+                root, "search", query, included_ids,
+                event_id=event_id,
+                output_tokens=token_estimate(rendered),
+                budget=budget,
+                truncated=truncated,
+                partial=False,
+            )
         return 0
     finally:
         con.close()
@@ -770,8 +1047,90 @@ def context_for_files(root: Path, files: list[str] | None = None,
         con.close()
 
 
+def _render_show_section_text(row: Any, section: str, matches: list[dict[str, str]]) -> str:
+    lines = [
+        f"# {row['title']} ({row['id']})",
+        (
+            f"[PARTIAL EXCERPT: section '{section}'; other sections omitted — "
+            f"run `oldhand show {row['id']}` for full record]"
+        ),
+        f"Summary: {' '.join(str(row['summary']).split())}",
+    ]
+    for item in matches:
+        lines.append("")
+        lines.append(f"Ancestry: {item['path']}")
+        lines.append(item["content"])
+    return "\n".join(lines)
+
+
+def _fit_show_json_budget(
+    base_payload: dict[str, Any],
+    *,
+    budget: int,
+    minimal_payload: dict[str, Any],
+    partial: bool,
+) -> tuple[str, bool]:
+    """Fit `show --json` output into `budget`, preserving valid JSON and identity."""
+    base_payload["budget"] = budget
+    base_payload["truncated"] = False
+    base_payload["budget_exceeded"] = False
+    full_rendered = _finalize_budget_json(dict(base_payload))
+    if token_estimate(full_rendered) <= budget:
+        return full_rendered, False
+
+    candidate = dict(base_payload)
+    candidate["truncated"] = True
+
+    if partial:
+        matches = [dict(m) for m in candidate.get("matches") or []]
+        while len(matches) > 1:
+            matches.pop()
+            candidate["matches"] = matches
+            candidate["omitted_matches"] = len(base_payload.get("matches") or []) - len(matches)
+            rendered = _finalize_budget_json(dict(candidate))
+            if token_estimate(rendered) <= budget:
+                return rendered, True
+        if matches:
+            orig_content = str(matches[0].get("content", ""))
+            for max_len in (800, 400, 160, 60, 0):
+                clipped, _ = _truncate_to_chars(orig_content, max_len) if max_len else ("", True)
+                matches[0]["content"] = clipped
+                matches[0]["content_truncated"] = True
+                candidate["matches"] = matches
+                rendered = _finalize_budget_json(dict(candidate))
+                if token_estimate(rendered) <= budget:
+                    return rendered, True
+    else:
+        orig_body = str(candidate.get("body", ""))
+        for max_len in (1600, 800, 400, 160, 60, 0):
+            clipped, _ = _truncate_to_chars(orig_body, max_len) if max_len else ("", True)
+            candidate["body"] = clipped
+            candidate["body_truncated"] = True
+            rendered = _finalize_budget_json(dict(candidate))
+            if token_estimate(rendered) <= budget:
+                return rendered, True
+        orig_summary = str(candidate.get("summary", ""))
+        for max_len in (160, 60, 0):
+            clipped, _ = _truncate_to_chars(orig_summary, max_len) if max_len else ("", True)
+            candidate["summary"] = clipped
+            candidate["summary_truncated"] = True
+            rendered = _finalize_budget_json(dict(candidate))
+            if token_estimate(rendered) <= budget:
+                return rendered, True
+
+    minimal = dict(minimal_payload)
+    minimal["budget"] = budget
+    minimal["truncated"] = True
+    minimal["budget_exceeded"] = False
+    rendered = _finalize_budget_json(dict(minimal))
+    if token_estimate(rendered) <= budget:
+        return rendered, True
+    minimal["budget_exceeded"] = True
+    return _finalize_budget_json(minimal), True
+
+
 def show(root: Path, rid: str, json_output: bool = False,
-         section: str | None = None) -> int:
+         section: str | None = None, budget: int | None = None) -> int:
     con = ensure_db(root)
     try:
         warn_index_state(root, con)
@@ -783,6 +1142,12 @@ def show(root: Path, rid: str, json_output: bool = False,
         if not row:
             print(f"Unknown record id: {rid}", file=sys.stderr)
             return 1
+
+        from_event_id = find_recent_search_event(root, rid)
+        event_id = new_event_id()
+        truncated = False
+        is_partial = section is not None
+
         if section is not None:
             matches, available = extract_sections(str(row["body"]), section)
             if not matches:
@@ -805,7 +1170,7 @@ def show(root: Path, rid: str, json_output: bool = False,
                     "SELECT anchor_path FROM entry_anchors WHERE entry_id=? ORDER BY anchor_path",
                     (rid,),
                 ).fetchall()]
-                payload = {
+                payload: dict[str, Any] = {
                     "schema_version": row["schema_version"], "id": row["id"],
                     "title": row["title"], "type": row["entry_type"],
                     "status": row["status"], "importance": row["importance"],
@@ -820,20 +1185,63 @@ def show(root: Path, rid: str, json_output: bool = False,
                     "matches": matches,
                     "token_estimate": excerpt_tokens,
                     "full_token_estimate": row["token_estimate"],
+                    "event_id": event_id,
                 }
-                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                if from_event_id is not None:
+                    payload["from_event_id"] = from_event_id
+                if budget is None:
+                    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+                else:
+                    minimal: dict[str, Any] = {
+                        "id": row["id"],
+                        "title": row["title"],
+                        "collection": row["collection_name"],
+                        "path": row["path"],
+                        "partial": True,
+                        "section_query": section,
+                        "event_id": event_id,
+                        "notice": "Output budget too small for full section excerpt; raise --budget.",
+                    }
+                    if from_event_id is not None:
+                        minimal["from_event_id"] = from_event_id
+                    rendered, truncated = _fit_show_json_budget(
+                        payload, budget=budget, minimal_payload=minimal, partial=True,
+                    )
+                print(rendered)
             else:
-                print(f"# {row['title']} ({row['id']})")
-                print(
-                    f"[PARTIAL EXCERPT: section '{section}'; other sections omitted — "
-                    f"run `oldhand show {row['id']}` for full record]"
-                )
-                print(f"Summary: {' '.join(str(row['summary']).split())}")
-                for item in matches:
-                    print()
-                    print(f"Ancestry: {item['path']}")
-                    print(item["content"])
-            log_retrieval(root, "show", rid, [rid])
+                rendered = _render_show_section_text(row, section, matches)
+                if budget is not None and token_estimate(rendered) > budget:
+                    truncated = True
+                    header = (
+                        f"# {row['title']} ({row['id']})\n"
+                        f"[PARTIAL EXCERPT: section '{section}'; other sections omitted]"
+                    )
+                    footer = (
+                        f"\n[TRUNCATED: output capped at ~{budget} tokens; "
+                        f"omit --budget or narrow --section]"
+                    )
+                    max_body_chars = budget * 4 - len(header) - len(footer) - 2
+                    if max_body_chars >= 24:
+                        body_chunk = "\n\n".join(
+                            f"Ancestry: {m['path']}\n{m['content']}" for m in matches
+                        )
+                        clipped, _ = _truncate_to_chars(body_chunk, max_body_chars)
+                        rendered = f"{header}\n\n{clipped}{footer}"
+                    else:
+                        rendered = (
+                            f"# {row['title']} ({row['id']})\n"
+                            f"[BUDGET EXCEEDED: budget ~{budget} tokens too small for section '{section}']"
+                        )
+                print(rendered)
+            log_retrieval(
+                root, "show", rid, [rid],
+                event_id=event_id,
+                output_tokens=token_estimate(rendered),
+                budget=budget,
+                truncated=truncated,
+                partial=True,
+                from_event_id=from_event_id,
+            )
             return 0
         if json_output:
             topics = [item["display_name"] for item in con.execute(
@@ -866,11 +1274,56 @@ def show(root: Path, rid: str, json_output: bool = False,
                 "relations": relations, "collection": row["collection_name"],
                 "path": row["path"], "token_estimate": row["token_estimate"],
                 "summary": row["summary"], "body": row["body"],
+                "event_id": event_id,
             }
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            if from_event_id is not None:
+                payload["from_event_id"] = from_event_id
+            if budget is None:
+                rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+            else:
+                minimal = {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "collection": row["collection_name"],
+                    "path": row["path"],
+                    "event_id": event_id,
+                    "notice": "Output budget too small for full record; raise --budget or use --section.",
+                }
+                if from_event_id is not None:
+                    minimal["from_event_id"] = from_event_id
+                rendered, truncated = _fit_show_json_budget(
+                    payload, budget=budget, minimal_payload=minimal, partial=False,
+                )
+            print(rendered)
         else:
-            print((Path(row["root_path"]) / row["path"]).read_text(encoding="utf-8"))
-        log_retrieval(root, "show", rid, [rid])
+            raw_text = (Path(row["root_path"]) / row["path"]).read_text(encoding="utf-8")
+            rendered = raw_text
+            if budget is not None and token_estimate(rendered) > budget:
+                truncated = True
+                header = f"# {row['title']} ({row['id']})"
+                footer = (
+                    f"\n[TRUNCATED: output capped at ~{budget} tokens; "
+                    f"omit --budget or use --section <heading>]"
+                )
+                max_body_chars = budget * 4 - len(header) - len(footer) - 2
+                if max_body_chars >= 24:
+                    clipped, _ = _truncate_to_chars(str(row["body"]).strip(), max_body_chars)
+                    rendered = f"{header}\n\n{clipped}{footer}"
+                else:
+                    rendered = (
+                        f"# {row['title']} ({row['id']})\n"
+                        f"[BUDGET EXCEEDED: budget ~{budget} tokens too small; raise --budget]"
+                    )
+            print(rendered)
+        log_retrieval(
+            root, "show", rid, [rid],
+            event_id=event_id,
+            output_tokens=token_estimate(rendered),
+            budget=budget,
+            truncated=truncated,
+            partial=is_partial,
+            from_event_id=from_event_id,
+        )
         return 0
     finally:
         con.close()
@@ -1120,10 +1573,20 @@ def usage(root: Path) -> int:
         return 0
 
     searches = 0
+    shows = 0
     empty = 0
     returned: dict[str, int] = {}
     opened: dict[str, int] = {}
     empty_queries: list[str] = []
+    search_tokens = 0
+    show_tokens = 0
+    known_token_events = 0
+    unknown_token_events = 0
+    budgeted_events = 0
+    truncated_events = 0
+    partial_shows = 0
+    attributed_shows = 0
+    recent_events: list[tuple[str, str, str]] = []
     for line in log.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -1131,15 +1594,44 @@ def usage(root: Path) -> int:
             rec = json.loads(line)
         except ValueError:
             continue
-        if rec.get("action") == "search":
+        if not isinstance(rec, dict):
+            continue
+        action = rec.get("action")
+        if action not in ("search", "show"):
+            continue
+        eid = rec.get("event_id")
+        if isinstance(eid, str) and eid:
+            recent_events.append((eid, action, str(rec.get("at", ""))[:10]))
+        out_tok = rec.get("output_tokens")
+        has_tok = isinstance(out_tok, int) and not isinstance(out_tok, bool) and out_tok >= 0
+        if has_tok:
+            known_token_events += 1
+        else:
+            unknown_token_events += 1
+        b_val = rec.get("budget")
+        if isinstance(b_val, int) and not isinstance(b_val, bool) and b_val > 0:
+            budgeted_events += 1
+        if rec.get("truncated") is True:
+            truncated_events += 1
+        if action == "search":
             searches += 1
+            if has_tok:
+                search_tokens += out_tok
             hits = rec.get("returned") or []
             if not hits:
                 empty += 1
                 empty_queries.append(str(rec.get("query", "")))
             for rid in hits:
                 returned[rid] = returned.get(rid, 0) + 1
-        elif rec.get("action") == "show":
+        else:
+            shows += 1
+            if has_tok:
+                show_tokens += out_tok
+            if rec.get("partial") is True:
+                partial_shows += 1
+            from_eid = rec.get("from_event_id")
+            if isinstance(from_eid, str) and from_eid:
+                attributed_shows += 1
             for rid in rec.get("returned") or []:
                 opened[rid] = opened.get(rid, 0) + 1
 
@@ -1157,6 +1649,22 @@ def usage(root: Path) -> int:
     print(f"searches: {searches}")
     if searches:
         print(f"found nothing: {empty} ({empty / searches:.0%})")
+    show_notes: list[str] = []
+    if partial_shows:
+        show_notes.append(f"{partial_shows} partial")
+    if attributed_shows:
+        show_notes.append(f"{attributed_shows} linked to search")
+    note_suffix = f" ({', '.join(show_notes)})" if show_notes else ""
+    print(f"shows: {shows}{note_suffix}")
+    if known_token_events:
+        print(
+            f"rendered output: ~{search_tokens + show_tokens} tokens "
+            f"({search_tokens} search, {show_tokens} show)"
+        )
+    if unknown_token_events:
+        print(f"output tokens unknown: {unknown_token_events} legacy event(s)")
+    if budgeted_events:
+        print(f"budgeted retrievals: {budgeted_events} ({truncated_events} truncated)")
     print(f"records: {len(all_ids)}")
     print(f"never returned by any search: {len(never)}")
     print(f"returned but never opened: {len(surfaced_never_opened)}")
@@ -1195,6 +1703,12 @@ def usage(root: Path) -> int:
         print("searches that found nothing:")
         for q in empty_queries[-8:]:
             print(f"  - {q}")
+
+    if recent_events:
+        print()
+        print("recent events (for oldhand feedback):")
+        for eid, action, day in recent_events[-3:]:
+            print(f"  - {eid} ({action}, {day})")
 
     return 0
 
@@ -1252,6 +1766,129 @@ def _eval_scores(results: list[dict]) -> dict:
     return out
 
 
+def _eval_ranker_info() -> dict[str, Any]:
+    """Build deterministic ranker configuration identity and digest."""
+    stopwords_sha256 = hashlib.sha256(
+        "\n".join(sorted(QUERY_STOPWORDS)).encode("utf-8")
+    ).hexdigest()
+    config = {
+        "tokenizer": TOKENIZER_SIGNATURE,
+        "text_weight": TEXT_WEIGHT,
+        "bm25_saturation_k": BM25_SATURATION_K,
+        "section_penalty": SECTION_PENALTY,
+        "topic_boost_per_hit": TOPIC_BOOST_PER_HIT,
+        "topic_boost_cap": TOPIC_BOOST_CAP,
+        "scope_match_boost": SCOPE_MATCH_BOOST,
+        "importance_boost": IMPORTANCE_BOOST,
+        "risk_boost": RISK_BOOST,
+        "durability_boost": DURABILITY_BOOST,
+        "status_boost": STATUS_BOOST,
+        "evidence_boost": EVIDENCE_BOOST,
+        "graph_expand_decay": GRAPH_EXPAND_DECAY,
+        "relevance_pool": RELEVANCE_POOL,
+        "stopwords_sha256": stopwords_sha256,
+    }
+    encoded = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    ranker_sha256 = hashlib.sha256(encoded.encode("ascii")).hexdigest()
+    return {
+        "ranker_id": f"fts5-{TOKENIZER_SIGNATURE}-{ranker_sha256[:12]}",
+        "ranker_sha256": ranker_sha256,
+        "ranker_config": config,
+    }
+
+
+def _eval_corpus_info(con: Any) -> dict[str, Any]:
+    """Hash logical record content/metadata/relations/anchors (excluding volatile timestamps)."""
+    topics_by_id: dict[str, list[str]] = {}
+    for row in con.execute(
+        """SELECT et.entry_id, t.topic_key
+           FROM entry_topics et JOIN topics t ON t.id = et.topic_id
+           ORDER BY et.entry_id, t.topic_key"""
+    ).fetchall():
+        topics_by_id.setdefault(str(row["entry_id"]), []).append(str(row["topic_key"]))
+
+    rels_by_id: dict[str, list[list[str]]] = {}
+    for row in con.execute(
+        """SELECT source_entry_id, relation_type, target_entry_id
+           FROM relations
+           ORDER BY source_entry_id, relation_type, target_entry_id"""
+    ).fetchall():
+        rels_by_id.setdefault(str(row["source_entry_id"]), []).append(
+            [str(row["relation_type"]), str(row["target_entry_id"])]
+        )
+
+    anchors_by_id: dict[str, list[str]] = {}
+    for row in con.execute(
+        "SELECT entry_id, anchor_path FROM entry_anchors ORDER BY entry_id, anchor_path"
+    ).fetchall():
+        anchors_by_id.setdefault(str(row["entry_id"]), []).append(str(row["anchor_path"]))
+
+    rows = con.execute(
+        """SELECT e.id, c.name AS coll, e.title, e.entry_type, e.status,
+                  e.importance, e.scope, e.risk, e.durability, e.evidence,
+                  e.expires_at, e.summary, e.body
+           FROM entries e
+           JOIN collections c ON c.id = e.collection_id
+           ORDER BY e.id"""
+    ).fetchall()
+
+    digest = hashlib.sha256()
+    active_count = 0
+    for row in rows:
+        eid = str(row["id"])
+        if row["status"] not in RETIRED_STATUSES and not is_expired(row["expires_at"]):
+            active_count += 1
+        canonical = json.dumps([
+            eid,
+            str(row["coll"]),
+            str(row["title"]),
+            str(row["entry_type"]),
+            str(row["status"]),
+            str(row["importance"]),
+            str(row["scope"]),
+            str(row["risk"]),
+            str(row["durability"]),
+            str(row["evidence"]),
+            row["expires_at"],
+            str(row["summary"]),
+            str(row["body"]),
+            topics_by_id.get(eid, []),
+            rels_by_id.get(eid, []),
+            anchors_by_id.get(eid, []),
+        ], separators=(",", ":"), ensure_ascii=True)
+        digest.update(canonical.encode("ascii"))
+        digest.update(b"\n")
+
+    return {
+        "corpus_sha256": digest.hexdigest(),
+        "corpus_records": len(rows),
+        "corpus_active_records": active_count,
+    }
+
+
+def _classify_eval_comparison(
+    prior: dict[str, Any],
+    corpus_sha256: str,
+    ranker_sha256: str,
+) -> tuple[str, str]:
+    prior_corpus = prior.get("corpus_sha256")
+    prior_ranker = prior.get("ranker_sha256")
+    if not isinstance(prior_corpus, str) or not isinstance(prior_ranker, str):
+        return ("legacy", "legacy baseline (corpus/ranker provenance not recorded)")
+    same_corpus = prior_corpus == corpus_sha256
+    same_ranker = prior_ranker == ranker_sha256
+    if same_corpus and same_ranker:
+        return ("fixed-input", "fixed-input (same eval set, corpus, and ranker)")
+    if not same_corpus and same_ranker:
+        return ("archive-changed", "archive-changed (corpus changed; same eval set and ranker)")
+    if same_corpus and not same_ranker:
+        return ("ranker-changed", "ranker-changed (ranker changed; same eval set and corpus)")
+    return (
+        "archive-and-ranker-changed",
+        "archive-and-ranker-changed (both corpus and ranker changed)",
+    )
+
+
 def evaluate(root: Path, save: str | None, against: str | None) -> int:
     """Measure retrieval against a set of queries with known correct answers.
 
@@ -1293,6 +1930,7 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
     case_lines = "\n".join(sorted(_eval_case_key(result) for result in results))
     eval_set_sha256 = hashlib.sha256(case_lines.encode("ascii")).hexdigest()
     scores = _eval_scores(results)
+    ranker_info = _eval_ranker_info()
 
     # Attribute each query to the collection its ANSWER lives in, so a total
     # miss still counts against the right collection.
@@ -1301,6 +1939,7 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
         home = {str(r["id"]): str(r["coll"]) for r in con.execute(
             """SELECT e.id, c.name AS coll FROM entries e
                JOIN collections c ON c.id=e.collection_id""")}
+        corpus_info = _eval_corpus_info(con)
     finally:
         con.close()
     for r in results:
@@ -1328,6 +1967,7 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
 
     print(f"{'rank':>5}  {'was':>4}  query")
     regressions = 0
+    improvements = 0
     for r in results:
         rank = r["rank"] or 0
         shown = str(rank) if rank else "-"
@@ -1337,9 +1977,12 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
             if pr is not None:
                 was = str(pr) if pr else "-"
                 worse = (pr and rank and rank > pr) or (pr and not rank)
+                better = (not pr and rank) or (pr and rank and rank < pr)
                 if worse:
                     regressions += 1
                     shown += " !"
+                elif better:
+                    improvements += 1
         print(f"{shown:>5}  {was:>4}  {r['q'][:58]}")
 
     print()
@@ -1363,8 +2006,13 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
         for k in ("recall@1", "recall@3", "recall@5"):
             d = scores[k] - ps[k]
             deltas.append(f"{k} {d:+.0%}")
+        _comp_code, comp_desc = _classify_eval_comparison(
+            prior, corpus_info["corpus_sha256"], ranker_info["ranker_sha256"],
+        )
         print(f"vs '{against}':  " + "  ".join(deltas) +
               f"  MRR {scores['mrr'] - ps['mrr']:+.2f}")
+        print(f"comparison: {comp_desc}")
+        print(f"changes: +{improvements} improved, -{regressions} regressed")
         if regressions:
             print(f"\n{regressions} quer(y/ies) ranked worse than '{against}', marked !")
 
@@ -1372,8 +2020,18 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
         out = _eval_runs_dir(root) / f"{save}.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(
-            {"saved_at": datetime.now().astimezone().replace(microsecond=0).isoformat(),
-             "eval_set_sha256": eval_set_sha256, "scores": scores, "results": results},
+            {
+                "saved_at": datetime.now().astimezone().replace(microsecond=0).isoformat(),
+                "eval_set_sha256": eval_set_sha256,
+                "corpus_sha256": corpus_info["corpus_sha256"],
+                "corpus_records": corpus_info["corpus_records"],
+                "corpus_active_records": corpus_info["corpus_active_records"],
+                "ranker_id": ranker_info["ranker_id"],
+                "ranker_sha256": ranker_info["ranker_sha256"],
+                "ranker_config": ranker_info["ranker_config"],
+                "scores": scores,
+                "results": results,
+            },
             indent=2), encoding="utf-8")
         print(f"\nSaved as '{save}'. Compare later with: oldhand eval --against {save}")
 

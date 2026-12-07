@@ -69,6 +69,18 @@ RETIRED_STATUSES = {"superseded", "deprecated"}
 DIRECT_STATUSES = STATUSES - {"superseded"}
 
 
+FEEDBACK_LABELS = {"useful", "irrelevant", "stale", "missed", "absent"}
+
+
+FEEDBACK_SUFFICIENCY = {"summary_sufficient", "full_read_needed", "unknown"}
+
+
+FEEDBACK_CHANGED_TASK = {"yes", "no", "unknown"}
+
+
+FEEDBACK_JUDGES = {"human", "agent", "unknown"}
+
+
 TYPE_DIRS = {
     "topic_summary": "topics",
     "decision": "decisions",
@@ -146,6 +158,9 @@ SECTION_MARKER = "zzsectionrow"
 
 
 EVIDENCE_THRESHOLD = 50
+
+
+ATTRIBUTION_WINDOW_SECONDS = 900
 
 
 CRITICAL_SHARE_LIMIT = 0.10

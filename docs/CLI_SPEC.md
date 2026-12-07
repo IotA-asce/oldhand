@@ -27,8 +27,8 @@ oldhand validate [--json]
 oldhand rebuild [--strict]
 oldhand search "query"
 oldhand search --history "query"
-oldhand search "query" --collection <name> --scope <scope> --type <type> --topic <topic> --status <status> --importance <level> --limit N [--json]
-oldhand show <id> [--json]
+oldhand search "query" --collection <name> --scope <scope> --type <type> --topic <topic> --status <status> --importance <level> --limit N [--expand] [--budget N] [--json]
+oldhand show <id> [--section HEADING] [--budget N] [--json]
 oldhand backlinks <id> [--json]
 oldhand list [--history] [--type <type>] [--topic <topic>] [--status <status>] [--importance <level>] [--collection <name>] [--limit N] [--json]
 oldhand topics [--collection <name>] [--limit N] [--json]
@@ -59,6 +59,8 @@ oldhand run-distill <run-id> <attempt-id> --title <text> --type <type> --importa
 oldhand doctor [--limit N]
 oldhand conflicts
 oldhand eval [--save <name>] [--against <name>]
+oldhand feedback <event-id|latest> --label <useful|irrelevant|stale|missed|absent> [--sufficiency <summary_sufficient|full_read_needed|unknown>] [--changed-task <yes|no|unknown>] [--judge <human|agent|unknown>] [--json]
+oldhand feedback-summary [--json]
 oldhand metrics [--full] [--export <path>] [--since YYYY-MM-DD --until YYYY-MM-DD]
 oldhand obsidian
 ```
@@ -225,14 +227,24 @@ token estimate, and complete summary. A miss is also a successful JSON
 document and includes the number of records searched plus suggested topics.
 Diagnostics still go to stderr, so stdout remains directly parseable.
 
+Pass `--budget N` to cap rendered `search` or `show` output to an approximate
+output token ceiling (`token_estimate`). When truncated, Oldhand keeps valid JSON
+and record identity intact and surfaces an explicit notice (`budget_exceeded`
+when even minimal output exceeds `--budget`). Retrieval events written to
+`.oldhand/retrieval.jsonl` use schema 2 with `event_id`, `output_tokens`,
+`budget`, `truncated`, `partial`, and bounded 15-minute `from_event_id`
+search-to-show attribution.
+
 `show <id>` prints the canonical Markdown record. Pass `--section HEADING`
 (or an ancestry path such as `"Knowledge > Retries"`) to read only a matching
 `##`/`###`/`####` excerpt while clearly marking partial scope and omitting
-other sections. With `--json`, `show` emits one structured object containing
-every indexed frontmatter field, topics, anchors, outgoing relations,
-collection, path, token estimate, summary, and body (or `matches` and
-`available_sections` when `--section` is given). Both text and JSON modes
-record the same `"show"` retrieval event.
+other sections. Pass `--budget N` to cap the rendered text or JSON excerpt. With
+`--json`, `show` emits one structured object containing every indexed
+frontmatter field, topics, anchors, outgoing relations, collection, path, token
+estimate, summary, body (or `matches` and `available_sections` when `--section`
+is given), and `event_id` (plus `from_event_id` if opened within 15 minutes of a
+search that surfaced it). Both text and JSON modes record the same `"show"`
+retrieval event.
 
 `oldhand context` proactively retrieves active records relevant to edited or
 specified files (`--files PATH...` and/or `--git-diff`), combining structured
@@ -594,8 +606,14 @@ each row and duplicate rows are preserved.
 A changed fingerprint exits with status 1 before reporting deltas or saving
 over the baseline. Use a new baseline when the questions or expected answers
 change. Older saved runs remain comparable with a warning that their
-evaluation-set provenance is unknown. The fingerprint covers the evaluation set.
-Corpus and ranker identity are not recorded by this command.
+evaluation-set provenance is unknown.
+
+Saved runs also record `corpus_sha256` (logical content, metadata, relations,
+topics, and anchors, excluding volatile timestamps), `corpus_records`,
+`corpus_active_records`, `ranker_id`, `ranker_sha256`, and `ranker_config`.
+`oldhand eval --against NAME` classifies each comparison on stdout as
+`fixed-input`, `archive-changed`, `ranker-changed`, `archive-and-ranker-changed`,
+or `legacy baseline` along with improvement/regression counts.
 
 With more than one collection it also reports a per-collection breakdown.
 Read that rather than the total: an archive can average 70% while one
@@ -617,14 +635,28 @@ failures are badly worded queries. Check which before changing any weight.
 decides whether the archive is working: how much of it anything has ever
 retrieved.
 
-It reports searches run, the share that found nothing, records never returned,
-and records returned but never opened. A record nothing retrieves costs tokens
-to write, adds noise to every ranking afterwards, and has never been useful,
-and that is invisible from the record itself.
+It reports searches run, shows, rendered output tokens (explicitly separating
+legacy events without `output_tokens`), budgeted/truncated counts, the share of
+searches that found nothing, records never returned, and records returned but
+never opened, plus recent `event_id`s for `oldhand feedback`. A record nothing
+retrieves costs tokens to write, adds noise to every ranking afterwards, and has
+never been useful, and that is invisible from the record itself.
 
 The never-retrieved list is withheld until 50 searches have been logged.
 Before that, "nothing has returned this" mostly means "nobody has asked yet",
 and acting on it would retire useful records on no evidence.
+
+## Feedback
+
+`oldhand feedback EVENT_ID --label LABEL` attaches an optional controlled
+usefulness judgment (`useful`, `irrelevant`, `stale`, `missed`, `absent`),
+sufficiency (`summary_sufficient`, `full_read_needed`, `unknown`),
+`--changed-task` (`yes`, `no`, `unknown`), and `--judge` (`human`, `agent`,
+`unknown`) to a logged retrieval event (or `latest`). Feedback rows are stored
+durably at `feedback/events.jsonl` outside `.oldhand/`, with latest-wins
+correction semantics per `(event_id, judge)`. `oldhand feedback-summary`
+reports aggregate counts and rates; `oldhand metrics` exports content-free
+feedback aggregates without any event IDs, query strings, or free text.
 
 `stats` warns when more than 10% of the archive is marked `critical`. That is
 the measured point where the label stops discriminating; see the budget rule

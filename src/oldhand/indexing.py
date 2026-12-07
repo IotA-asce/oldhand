@@ -12,8 +12,14 @@ import re
 import sqlite3
 import sys
 import tempfile
+import uuid
 
-from .constants import RELATION_TYPES, SECTION_MARKER, TOKENIZER_SIGNATURE
+from .constants import (
+    ATTRIBUTION_WINDOW_SECONDS,
+    RELATION_TYPES,
+    SECTION_MARKER,
+    TOKENIZER_SIGNATURE,
+)
 from .workspace import (
     archive_lock,
     collection_id,
@@ -563,7 +569,73 @@ def read_meta(con: sqlite3.Connection, key: str, default: str = "") -> str:
     return str(row["value"]) if row else default
 
 
-def log_retrieval(root: Path, action: str, query: str, returned: list[str]) -> None:
+def new_event_id() -> str:
+    """Return a unique local identifier for a retrieval event."""
+    return f"ev-{uuid.uuid4().hex[:12]}"
+
+
+def find_recent_search_event(
+    root: Path,
+    record_id: str,
+    max_age_seconds: int = ATTRIBUTION_WINDOW_SECONDS,
+) -> str | None:
+    """Return the latest recent search event id that surfaced `record_id`, if any."""
+    path = root / ".oldhand" / "retrieval.jsonl"
+    if not path.exists():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    now = datetime.now().astimezone()
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("action") != "search":
+            continue
+        eid = rec.get("event_id")
+        returned = rec.get("returned")
+        at = rec.get("at")
+        if (
+            not isinstance(eid, str)
+            or not eid
+            or not isinstance(returned, list)
+            or record_id not in returned
+            or not isinstance(at, str)
+        ):
+            continue
+        normalized = at[:-1] + "+00:00" if at.endswith("Z") else at
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            continue
+        delta = (now - parsed).total_seconds()
+        if -60 <= delta <= max_age_seconds:
+            return eid
+    return None
+
+
+def log_retrieval(
+    root: Path,
+    action: str,
+    query: str,
+    returned: list[str],
+    *,
+    event_id: str | None = None,
+    output_tokens: int | None = None,
+    budget: int | None = None,
+    truncated: bool = False,
+    partial: bool = False,
+    from_event_id: str | None = None,
+) -> str | None:
     """Append one line per retrieval to .oldhand/retrieval.jsonl.
 
     Without this there is no way to answer the questions the migration plan
@@ -575,19 +647,29 @@ def log_retrieval(root: Path, action: str, query: str, returned: list[str]) -> N
     Local, derived, gitignored with the rest of `.oldhand/`, and never allowed
     to break a search: any failure here is silently ignored.
     """
+    eid = event_id or new_event_id()
     try:
         line = json.dumps({
+            "schema": 2,
+            "event_id": eid,
             "at": datetime.now().astimezone().replace(microsecond=0).isoformat(),
             "action": action,
             "query": query,
             "returned": returned,
+            "output_tokens": output_tokens,
+            "budget": budget,
+            "truncated": bool(truncated),
+            "partial": bool(partial),
+            "from_event_id": from_event_id,
         }, ensure_ascii=False)
         path = root / ".oldhand" / "retrieval.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(line + chr(10))
+        with archive_lock(root, "retrieval"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + chr(10))
+        return eid
     except OSError:
-        pass
+        return None
 
 
 def warn_index_state(root: Path, con: sqlite3.Connection) -> None:

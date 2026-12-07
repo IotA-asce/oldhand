@@ -702,6 +702,66 @@ class CoreCliTests(E2ETestCase):
         self.assertEqual(ctx_payload["results"][0]["id"], "pay_rule")
         self.assertIn("anchor", ctx_payload["results"][0]["match_reasons"])
 
+    def test_eval_provenance_budget_and_feedback_cli(self):
+        self.record("gateway_rule")
+        self.assertEqual(self.oldhand("rebuild").returncode, 0)
+
+        # Eval provenance baseline
+        eval_dir = self.archive / "eval"
+        eval_dir.mkdir(exist_ok=True)
+        (eval_dir / "queries.jsonl").write_text(
+            '{"q":"gateway retries","expect":["gateway_rule"]}\n',
+            encoding="utf-8",
+        )
+        save_res = self.oldhand("eval", "--save", "v1")
+        self.assertEqual(save_res.returncode, 0, save_res.stderr)
+        cmp_res = self.oldhand("eval", "--against", "v1")
+        self.assertEqual(cmp_res.returncode, 0, cmp_res.stderr)
+        self.assertIn("fixed-input", cmp_res.stdout)
+
+        # Budgeted search -> budgeted section/full show with attribution
+        sr = self.oldhand("search", "gateway retries", "--budget", "250", "--json")
+        self.assertEqual(sr.returncode, 0, sr.stderr)
+        sr_payload = json.loads(sr.stdout)
+        self.assertEqual(sr_payload["count"], 1)
+        self.assertIn("event_id", sr_payload)
+        self.assertFalse(sr_payload["budget_exceeded"])
+
+        sh = self.oldhand("show", "gateway_rule", "--budget", "250", "--json")
+        self.assertEqual(sh.returncode, 0, sh.stderr)
+        sh_payload = json.loads(sh.stdout)
+        self.assertEqual(sh_payload["from_event_id"], sr_payload["event_id"])
+
+        # Feedback + feedback-summary + usage + metrics export
+        fb = self.oldhand(
+            "feedback",
+            sr_payload["event_id"],
+            "--label", "useful",
+            "--sufficiency", "summary_sufficient",
+            "--changed-task", "yes",
+            "--judge", "human",
+            "--json",
+        )
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        self.assertEqual(json.loads(fb.stdout)["label"], "useful")
+
+        fs = self.oldhand("feedback-summary", "--json")
+        self.assertEqual(fs.returncode, 0, fs.stderr)
+        fs_payload = json.loads(fs.stdout)
+        self.assertEqual(fs_payload["judgments"], 1)
+        self.assertEqual(fs_payload["useful_rate"], 1.0)
+
+        us = self.oldhand("usage")
+        self.assertEqual(us.returncode, 0, us.stderr)
+        self.assertIn("rendered output:", us.stdout)
+
+        export_path = self.archive / "metrics_export.json"
+        mt = self.oldhand("metrics", "--export", str(export_path))
+        self.assertEqual(mt.returncode, 0, mt.stderr)
+        exp_payload = json.loads(export_path.read_text(encoding="utf-8"))
+        self.assertEqual(exp_payload["latest"]["feedback"]["judgments"], 1)
+        self.assertNotIn("gateway_rule", export_path.read_text(encoding="utf-8"))
+
 
 @unittest.skipUnless(os.name == "nt", "Native Windows command launcher integration")
 class WindowsLauncherTests(E2ETestCase):

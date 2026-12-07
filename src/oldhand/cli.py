@@ -44,6 +44,10 @@ from .constants import (
     DURABILITY,
     ENTRY_TYPES,
     EVIDENCE,
+    FEEDBACK_CHANGED_TASK,
+    FEEDBACK_JUDGES,
+    FEEDBACK_LABELS,
+    FEEDBACK_SUFFICIENCY,
     IMPORTANCE,
     RELATION_TYPES,
     RISKS,
@@ -52,6 +56,12 @@ from .constants import (
 )
 from .workspace import workspace_root
 from .indexing import rebuild
+from .feedback import (
+    feedback_path,
+    feedback_summary_cmd,
+    record_feedback,
+    summarize_feedback,
+)
 from .search import (
     backlinks,
     context_for_files,
@@ -94,6 +104,7 @@ from .harness import (
 # presented before the split. Importers and tests refer to these names
 # through this module.
 from .constants import (  # noqa: F401,E402
+    ATTRIBUTION_WINDOW_SECONDS,
     BM25_SATURATION_K,
     CRITICAL_SHARE_LIMIT,
     DIRECT_STATUSES,
@@ -103,6 +114,10 @@ from .constants import (  # noqa: F401,E402
     EVIDENCE,
     EVIDENCE_BOOST,
     EVIDENCE_THRESHOLD,
+    FEEDBACK_CHANGED_TASK,
+    FEEDBACK_JUDGES,
+    FEEDBACK_LABELS,
+    FEEDBACK_SUFFICIENCY,
     FRONTMATTER_RE,
     GRAPH_EXPAND_DECAY,
     HEADING_RE,
@@ -173,8 +188,10 @@ from .indexing import (  # noqa: F401,E402
     content_hash,
     ensure_db,
     expand_identifiers,
+    find_recent_search_event,
     generate_index,
     log_retrieval,
+    new_event_id,
     read_meta,
     rebuild,
     split_sections,
@@ -182,7 +199,9 @@ from .indexing import (  # noqa: F401,E402
     warn_index_state,
 )
 from .search import (  # noqa: F401,E402
+    _eval_corpus_info,
     _eval_path,
+    _eval_ranker_info,
     _eval_runs_dir,
     _eval_scores,
     _run_eval,
@@ -360,12 +379,16 @@ def main() -> int:
                           help="restrict to one exact importance level")
     p_search.add_argument("--expand", action="store_true",
                           help="include 1-hop active caused_by/depends_on neighbors")
+    p_search.add_argument("--budget", type=positive_int, default=None,
+                          help="optional approximate output token budget")
     p_search.add_argument("--json", dest="json_output", action="store_true",
                           help="emit one machine-readable JSON document")
 
     p_show = sub.add_parser("show")
     p_show.add_argument("id")
     p_show.add_argument("--section", help="return only the matching ##/###/#### section")
+    p_show.add_argument("--budget", type=positive_int, default=None,
+                        help="optional approximate output token budget")
     p_show.add_argument("--json", dest="json_output", action="store_true",
                         help="emit one machine-readable JSON document")
 
@@ -480,6 +503,23 @@ def main() -> int:
     p_compact.add_argument("sources", nargs="+")
     p_compact.add_argument("--dry-run", action="store_true")
     p_compact.add_argument("--json", dest="json_output", action="store_true")
+
+    p_feedback = sub.add_parser("feedback", help="record usefulness feedback for a retrieval event")
+    p_feedback.add_argument("event_id", help="retrieval event id (or 'latest')")
+    p_feedback.add_argument("--label", required=True, choices=sorted(FEEDBACK_LABELS))
+    p_feedback.add_argument("--sufficiency", default="unknown",
+                            choices=sorted(FEEDBACK_SUFFICIENCY))
+    p_feedback.add_argument("--changed-task", dest="changed_task", default="unknown",
+                            choices=sorted(FEEDBACK_CHANGED_TASK))
+    p_feedback.add_argument("--judge", default="unknown", choices=sorted(FEEDBACK_JUDGES))
+    p_feedback.add_argument("--json", dest="json_output", action="store_true",
+                            help="emit one machine-readable JSON document")
+
+    p_feedback_summary = sub.add_parser(
+        "feedback-summary", help="summarize recorded retrieval feedback"
+    )
+    p_feedback_summary.add_argument("--json", dest="json_output", action="store_true",
+                                    help="emit one machine-readable JSON document")
 
     p_run_start = sub.add_parser("run-start", help="start a structured discovery run")
     p_run_start.add_argument("--id")
@@ -618,9 +658,11 @@ def _dispatch(args, root: Path) -> int:
         return search(root, args.query, args.history, args.limit, args.scope, args.collection,
                       entry_type=args.entry_type, topic=args.topic,
                       json_output=args.json_output, status=args.status,
-                      importance=args.importance, expand=args.expand)
+                      importance=args.importance, expand=args.expand,
+                      budget=args.budget)
     if args.command == "show":
-        return show(root, args.id, json_output=args.json_output, section=args.section)
+        return show(root, args.id, json_output=args.json_output, section=args.section,
+                    budget=args.budget)
     if args.command == "context":
         return context_for_files(
             root, files=args.files, git_diff=args.git_diff, limit=args.limit,
@@ -676,6 +718,18 @@ def _dispatch(args, root: Path) -> int:
     if args.command == "compact":
         return compact_records(root, args.target, args.sources,
                                args.dry_run, args.json_output)
+    if args.command == "feedback":
+        return record_feedback(
+            root,
+            args.event_id,
+            args.label,
+            sufficiency=args.sufficiency,
+            changed_task=args.changed_task,
+            judge=args.judge,
+            json_output=args.json_output,
+        )
+    if args.command == "feedback-summary":
+        return feedback_summary_cmd(root, args.json_output)
     if args.command == "run-start":
         return experience.start_run(
             root, args.task, args.evaluator, args.policy, args.goal, args.workers,

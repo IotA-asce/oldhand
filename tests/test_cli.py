@@ -2024,6 +2024,348 @@ class LoreTests(unittest.TestCase):
         self.assertIn("Available sections:", self.errors.getvalue())
         self.assertIn("Knowledge > Retries", self.errors.getvalue())
 
+    def _write_note(
+        self,
+        rid,
+        title,
+        summary,
+        body="## Knowledge\n\nKnown facts.\n",
+        **meta_overrides,
+    ):
+        meta = dict(
+            schema_version=1, id=rid, type="lesson", status="current",
+            importance="normal", scope="repository", risk="low",
+            durability="long_lived", evidence="verified", topics=["testing"],
+            created_at="2026-09-17T00:00:00+00:00",
+            updated_at="2026-09-17T00:00:00+00:00", relations={},
+        )
+        meta.update(meta_overrides)
+        path = self.root / "memory" / f"{rid}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if body.lstrip().startswith("## Summary"):
+            content = f"---\n{yaml.safe_dump(meta)}---\n\n# {title}\n\n{body}\n"
+        else:
+            content = (
+                f"---\n{yaml.safe_dump(meta)}---\n\n# {title}\n\n"
+                f"## Summary\n\n{summary}\n\n{body}\n"
+            )
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_eval_provenance_records_corpus_and_ranker_and_classifies_changes(self):
+        from oldhand import search as search_mod
+
+        self._write_note(
+            "gateway",
+            title="Gateway Retry Rule",
+            summary="Retry idempotent gateway calls with exponential backoff.",
+        )
+        self._write_note(
+            "cache",
+            title="Cache Warmup Note",
+            summary="Prewarm read cache before peak traffic windows.",
+        )
+        oldhand.rebuild(self.root, quiet=True)
+        qpath = self.root / "eval" / "queries.jsonl"
+        qpath.parent.mkdir(parents=True, exist_ok=True)
+        qpath.write_text('{"q":"gateway retry","expect":["gateway"]}\n', encoding="utf-8")
+
+        self.assertEqual(oldhand.evaluate(self.root, "base", None), 0)
+        base_file = self.root / "eval" / "runs" / "base.json"
+        base_data = json.loads(base_file.read_text(encoding="utf-8"))
+        self.assertRegex(base_data["corpus_sha256"], r"^[0-9a-f]{64}$")
+        self.assertRegex(base_data["ranker_sha256"], r"^[0-9a-f]{64}$")
+        self.assertTrue(base_data["ranker_id"].startswith("fts5-"))
+        self.assertIn("stopwords_sha256", base_data["ranker_config"])
+
+        # fixed-input comparison leaves stderr clean
+        self.output.seek(0)
+        self.output.truncate()
+        self.errors.seek(0)
+        self.errors.truncate()
+        self.assertEqual(oldhand.evaluate(self.root, None, "base"), 0)
+        self.assertIn("fixed-input", self.output.getvalue())
+        self.assertEqual(self.errors.getvalue(), "")
+
+        # archive-changed classification
+        self._write_note(
+            "extra",
+            title="Extra Note",
+            summary="Extra unrelated operational documentation record.",
+        )
+        oldhand.rebuild(self.root, quiet=True)
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(oldhand.evaluate(self.root, None, "base"), 0)
+        self.assertIn("archive-changed", self.output.getvalue())
+
+        # ranker-changed + archive-and-ranker-changed
+        self.assertEqual(oldhand.evaluate(self.root, "after_add", None), 0)
+        with mock.patch.object(search_mod, "SECTION_PENALTY", 9.0):
+            self.output.seek(0)
+            self.output.truncate()
+            self.assertEqual(oldhand.evaluate(self.root, None, "after_add"), 0)
+            self.assertIn("ranker-changed", self.output.getvalue())
+
+            self.output.seek(0)
+            self.output.truncate()
+            self.assertEqual(oldhand.evaluate(self.root, None, "base"), 0)
+            self.assertIn("archive-and-ranker-changed", self.output.getvalue())
+
+        # legacy baseline without corpus/ranker metadata
+        legacy_data = dict(base_data)
+        legacy_data.pop("corpus_sha256")
+        legacy_data.pop("ranker_sha256")
+        (self.root / "eval" / "runs" / "legacy.json").write_text(
+            json.dumps(legacy_data), encoding="utf-8"
+        )
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(oldhand.evaluate(self.root, None, "legacy"), 0)
+        self.assertIn("legacy baseline", self.output.getvalue())
+
+    def test_search_and_show_budget_text_and_json_including_tiny_budgets_and_unicode(self):
+        long_summary = (
+            "Detailed retry invariant with Unicode arrow -> → and repeated "
+            "diagnostic notes " * 12
+        )
+        long_body = (
+            "## Summary\n\n" + long_summary + "\n\n"
+            "## Knowledge\n\n" + ("Keep idempotency keys deterministic across retries → 日本語. " * 25)
+        )
+        self._write_note("alpha", title="Alpha Retry → Guide", summary=long_summary, body=long_body)
+        self._write_note(
+            "beta",
+            title="Beta Retry Policy",
+            summary="Secondary retry policy for batch webhook delivery pipelines.",
+        )
+        self._write_note(
+            "gamma",
+            title="Gamma Retry Timeout",
+            summary="Timeout budget guidance for upstream retry loops.",
+        )
+        oldhand.rebuild(self.root, quiet=True)
+
+        # JSON search with moderate budget fits valid JSON within budget
+        self.output.seek(0)
+        self.output.truncate()
+        rc = oldhand.search(self.root, "retry", False, 5, None, None,
+                            json_output=True, budget=250)
+        self.assertEqual(rc, 0)
+        raw_json = self.output.getvalue()
+        payload = json.loads(raw_json)
+        self.assertGreaterEqual(payload["count"], 1)
+        self.assertLessEqual(oldhand.token_estimate(raw_json), 250)
+        self.assertFalse(payload["budget_exceeded"])
+        self.assertIn("event_id", payload)
+
+        # Tiny impossible search JSON budget stays valid JSON and preserves top_match_id
+        self.output.seek(0)
+        self.output.truncate()
+        rc = oldhand.search(self.root, "retry", False, 5, None, None,
+                            json_output=True, budget=5)
+        self.assertEqual(rc, 0)
+        tiny_payload = json.loads(self.output.getvalue())
+        self.assertTrue(tiny_payload["truncated"])
+        self.assertTrue(tiny_payload["budget_exceeded"])
+        self.assertIn(tiny_payload["top_match_id"], {"alpha", "beta", "gamma"})
+
+        # Text search with budget truncates cleanly without exceeding budget
+        self.output.seek(0)
+        self.output.truncate()
+        rc = oldhand.search(self.root, "retry", False, 5, None, None,
+                            json_output=False, budget=120)
+        self.assertEqual(rc, 0)
+        text_search = self.output.getvalue()
+        self.assertLessEqual(oldhand.token_estimate(text_search), 120)
+        self.assertIn("[TRUNCATED:", text_search)
+
+        # Tiny text search budget preserves top match id
+        self.output.seek(0)
+        self.output.truncate()
+        rc = oldhand.search(self.root, "retry", False, 5, None, None,
+                            json_output=False, budget=10)
+        self.assertEqual(rc, 0)
+        self.assertIn("[BUDGET EXCEEDED:", self.output.getvalue())
+
+        # Full show text + JSON budgets
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(oldhand.show(self.root, "alpha", json_output=False, budget=80), 0)
+        show_text = self.output.getvalue()
+        self.assertLessEqual(oldhand.token_estimate(show_text), 80)
+        self.assertIn("alpha", show_text)
+        self.assertIn("[TRUNCATED:", show_text)
+
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(oldhand.show(self.root, "alpha", json_output=True, budget=160), 0)
+        show_json_raw = self.output.getvalue()
+        show_json = json.loads(show_json_raw)
+        self.assertLessEqual(oldhand.token_estimate(show_json_raw), 160)
+        self.assertTrue(show_json["truncated"])
+        self.assertEqual(show_json["id"], "alpha")
+
+        # Section show text + tiny JSON budgets
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(
+            oldhand.show(self.root, "alpha", json_output=False, section="Knowledge", budget=70),
+            0,
+        )
+        sec_text = self.output.getvalue()
+        self.assertLessEqual(oldhand.token_estimate(sec_text), 70)
+        self.assertIn("PARTIAL EXCERPT", sec_text)
+
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(
+            oldhand.show(self.root, "alpha", json_output=True, section="Knowledge", budget=5),
+            0,
+        )
+        sec_tiny = json.loads(self.output.getvalue())
+        self.assertTrue(sec_tiny["partial"])
+        self.assertTrue(sec_tiny["truncated"])
+        self.assertTrue(sec_tiny["budget_exceeded"])
+        self.assertEqual(sec_tiny["id"], "alpha")
+
+    def test_retrieval_event_versioning_attribution_and_legacy_accounting(self):
+        from datetime import datetime, timedelta
+
+        self._write_note(
+            "rec_a",
+            title="Connection Pool Timeout",
+            summary="Connection pool timeout handling under burst traffic.",
+        )
+        self._write_note(
+            "rec_b",
+            title="Cache Invalidator Note",
+            summary="Cache invalidation hooks run after commit.",
+        )
+        oldhand.rebuild(self.root, quiet=True)
+
+        # Write a legacy schema-1 search without output_tokens + an expired search (>15m)
+        old_time = (datetime.now().astimezone() - timedelta(minutes=30)).replace(microsecond=0).isoformat()
+        log_path = self.root / ".oldhand" / "retrieval.jsonl"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            "\n".join([
+                json.dumps({"at": "2026-09-18T10:00:00+00:00", "action": "search",
+                            "query": "legacy", "returned": ["rec_a"]}),
+                json.dumps({"schema": 2, "event_id": "ev-stale000000", "at": old_time,
+                            "action": "search", "query": "cache", "returned": ["rec_b"],
+                            "output_tokens": 50, "budget": None, "truncated": False,
+                            "partial": False, "from_event_id": None}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # Opening rec_b should NOT attribute to the 30-min-old search
+        self.assertEqual(oldhand.show(self.root, "rec_b", json_output=True), 0)
+        show_b = json.loads(self.output.getvalue())
+        self.assertNotIn("from_event_id", show_b)
+
+        # Recent search surfacing rec_a attributes subsequent show(rec_a)
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(oldhand.search(self.root, "connection pool", False, 5, None, None, json_output=True), 0)
+        search_a = json.loads(self.output.getvalue())
+        search_eid = search_a["event_id"]
+
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(oldhand.show(self.root, "rec_a", json_output=True), 0)
+        show_a = json.loads(self.output.getvalue())
+        self.assertEqual(show_a["from_event_id"], search_eid)
+
+        # Metrics and usage count legacy row as unknown rather than guessing from archive tokens
+        m = oldhand.collect_metrics(self.root)
+        ret = m["retrieval"]
+        self.assertEqual(ret["events_without_output_tokens"], 1)
+        self.assertEqual(ret["events_with_output_tokens"], 4)
+        self.assertEqual(ret["attributed_shows"], 1)
+        self.assertGreater(ret["total_output_tokens"], 50)
+
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(oldhand.usage(self.root), 0)
+        usage_out = self.output.getvalue()
+        self.assertIn("rendered output:", usage_out)
+        self.assertIn("1 legacy event(s)", usage_out)
+        self.assertIn("1 linked to search", usage_out)
+
+    def test_feedback_recording_corrections_aggregation_and_metrics_privacy(self):
+        self._write_note(
+            "secret_id_marker",
+            title="Private Topic Marker",
+            summary="Confidential architecture note for internal payment switch.",
+            topics=["secret-topic"],
+        )
+        oldhand.rebuild(self.root, quiet=True)
+
+        # Missing event fails cleanly
+        self.assertEqual(oldhand.record_feedback(self.root, "ev-missing", "useful"), 1)
+        self.assertIn("Unknown retrieval event id", self.errors.getvalue())
+
+        # Search creates an event_id we can rate
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(
+            oldhand.search(self.root, "confidential payment", False, 5, None, None, json_output=True),
+            0,
+        )
+        search_payload = json.loads(self.output.getvalue())
+        self.assertEqual([item["id"] for item in search_payload["results"]], ["secret_id_marker"])
+        eid = search_payload["event_id"]
+
+        # Initial human rating, then correction by same judge, plus independent agent rating via 'latest'
+        self.assertEqual(
+            oldhand.record_feedback(
+                self.root, eid, "irrelevant",
+                sufficiency="full_read_needed", changed_task="no", judge="human", json_output=True,
+            ),
+            0,
+        )
+        self.assertEqual(
+            oldhand.record_feedback(
+                self.root, eid, "useful",
+                sufficiency="summary_sufficient", changed_task="yes", judge="human",
+            ),
+            0,
+        )
+        self.assertEqual(
+            oldhand.record_feedback(
+                self.root, "latest", "stale",
+                sufficiency="unknown", changed_task="no", judge="agent",
+            ),
+            0,
+        )
+
+        # Feedback file is durable outside .oldhand/
+        fb_file = oldhand.feedback_path(self.root)
+        self.assertTrue(fb_file.exists())
+        self.assertNotIn(".oldhand", str(fb_file.relative_to(self.root)))
+        self.assertEqual(len(fb_file.read_text(encoding="utf-8").splitlines()), 3)
+
+        summary = oldhand.summarize_feedback(self.root)
+        self.assertEqual(summary["raw_events"], 3)
+        self.assertEqual(summary["judgments"], 2)
+        self.assertEqual(summary["corrections"], 1)
+        self.assertEqual(summary["by_label"], {"useful": 1, "stale": 1})
+        self.assertEqual(summary["by_judge"], {"human": 1, "agent": 1})
+        self.assertEqual(summary["useful_rate"], 0.5)
+
+        # Export audit & privacy guarantee
+        export_file = self.root / "share_feedback.json"
+        self.assertEqual(oldhand.metrics(self.root, False, str(export_file)), 0)
+        exported_text = export_file.read_text(encoding="utf-8")
+        exported = json.loads(exported_text)
+        self.assertEqual(exported["metrics_schema"], 2)
+        self.assertEqual(oldhand._audit_export(exported), [])
+        self.assertEqual(exported["latest"]["feedback"]["judgments"], 2)
+        for secret in ("secret_id_marker", "secret-topic", "confidential payment", eid, str(self.root)):
+            self.assertNotIn(secret, exported_text)
+
 
 if __name__ == "__main__":
     unittest.main()

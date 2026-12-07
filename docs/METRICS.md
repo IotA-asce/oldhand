@@ -89,7 +89,13 @@ Counts, rates, percentiles and scores. Specifically:
   rows, token and summary-length percentiles, distributions across every
   schema dimension
 - retrieval: searches, shows, active days, empty-search count/rate, coverage,
-  distinct returned/opened record counts and distinct open rate
+  distinct returned/opened record counts, distinct open rate, rendered output
+  tokens (`search_output_tokens`, `show_output_tokens`, `total_output_tokens`),
+  legacy event unknown counts (`events_without_output_tokens`), budgeted and
+  truncated event counts, partial shows, and search-to-show attributions
+- feedback: aggregate counts and useful rate (`judgments`, `raw_events`,
+  `corrections`, `useful_rate`, `by_label`, `by_sufficiency`,
+  `by_changed_task`, `by_judge`) without `event_id`s or free-form notes
 - health: findability, thin summaries, invalid records
 - eval scores, if you keep an eval set
 - Oldhand version, Python version, operating system name
@@ -97,8 +103,14 @@ Counts, rates, percentiles and scores. Specifically:
 ### Export versions
 
 New snapshots use `schema: 2`, and new bundles use `metrics_schema: 2`. The
-additive retrieval fields are `zero_result_searches` and
-`distinct_records_opened`. Schema-1 daily snapshots, including the legacy
+additive retrieval fields include `zero_result_searches`,
+`distinct_records_opened`, `search_output_tokens`, `show_output_tokens`,
+`total_output_tokens`, `events_with_output_tokens`,
+`events_without_output_tokens`, `budgeted_events`, `truncated_events`,
+`partial_shows`, and `attributed_shows`, along with content-free `feedback`
+aggregates. Legacy retrieval events without `output_tokens` stay explicitly
+counted under `events_without_output_tokens` rather than being guessed from
+current record sizes. Schema-1 daily snapshots, including the legacy
 `lore_version` spelling, remain readable and retain their original fields in
 exported history. Export does not rewrite old history to add missing counters.
 

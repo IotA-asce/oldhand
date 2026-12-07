@@ -10,6 +10,22 @@ released versions.
 
 ### Added
 
+- Corpus and ranker identity provenance (`corpus_sha256`, `ranker_id`,
+  `ranker_sha256`, `ranker_config`) in `oldhand eval --save`, plus explicit
+  comparison classification (`fixed-input`, `archive-changed`, `ranker-changed`,
+  `archive-and-ranker-changed`, or `legacy`) on `oldhand eval --against`.
+- Explicit approximate output token budgets (`--budget N`) on `oldhand search`,
+  `oldhand show`, and `oldhand show --section`, preserving valid JSON, record
+  identity, and clear truncation/budget-exceeded notices even on tiny budgets.
+- Schema-2 local retrieval log events in `.oldhand/retrieval.jsonl` with
+  `event_id`, `output_tokens`, `budget`, `truncated`, `partial`, and bounded
+  15-minute `from_event_id` search-to-show attribution, plus output-volume
+  accounting in `oldhand usage` and `oldhand metrics` (keeping legacy events
+  explicitly marked unknown).
+- Durable local usefulness feedback (`oldhand feedback` and
+  `oldhand feedback-summary`) stored under `feedback/events.jsonl` outside
+  `.oldhand/` with latest-wins correction semantics and privacy-audited
+  aggregate export in `oldhand metrics`.
 - Structured relative code anchors (`anchors:` frontmatter, `new --anchors`,
   `oldhand anchor --add/--remove`) with missing-file and git-commit drift
   checks in `doctor` and `conflicts`.
