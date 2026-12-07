@@ -13,8 +13,9 @@ import sqlite3
 import sys
 import tempfile
 
-from .constants import RELATION_TYPES, SECTION_MARKER
+from .constants import RELATION_TYPES, SECTION_MARKER, TOKENIZER_SIGNATURE
 from .workspace import (
+    archive_lock,
     collection_id,
     collection_name,
     db_path,
@@ -125,6 +126,85 @@ def archive_fingerprint(root: Path) -> str:
     return f"{count}:{digest.hexdigest()[:16]}"
 
 
+def _serialize_expires_at(value: object) -> str | None:
+    if value is None or value == "":
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
+                        topic_ids: dict[tuple[str, str], int]) -> None:
+    meta = r["meta"]
+    rid = str(meta["id"])
+    rel_path = r["path"].relative_to(r["collection_root"]).as_posix()
+    expires = _serialize_expires_at(meta.get("expires_at"))
+
+    con.execute(
+        """INSERT INTO entries(
+            id, collection_id, path, schema_version, title, entry_type,
+            status, importance, scope, risk, durability, evidence,
+            created_at, updated_at, expires_at, summary, body,
+            content_hash, token_estimate
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            rid, cid, rel_path, int(meta.get("schema_version", 1)),
+            r["title"], str(meta["type"]), str(meta["status"]),
+            str(meta["importance"]), str(meta["scope"]), str(meta["risk"]),
+            str(meta["durability"]), str(meta["evidence"]),
+            str(meta["created_at"]), str(meta["updated_at"]), expires,
+            r["summary"], r["body"], content_hash(r["text"]),
+            token_estimate(r["body"]),
+        ),
+    )
+
+    for topic in r["topics"]:
+        key = topic.lower().strip().replace(" ", "-")
+        cache_key = (cid, key)
+        if cache_key not in topic_ids:
+            con.execute(
+                """INSERT OR IGNORE INTO topics(collection_id, topic_key, display_name)
+                   VALUES (?,?,?)""",
+                (cid, key, topic),
+            )
+            row = con.execute(
+                "SELECT id FROM topics WHERE collection_id=? AND topic_key=?",
+                (cid, key),
+            ).fetchone()
+            topic_ids[cache_key] = int(row["id"])
+        con.execute(
+            "INSERT OR IGNORE INTO entry_topics(entry_id, topic_id) VALUES (?,?)",
+            (rid, topic_ids[cache_key]),
+        )
+
+    # Identifier expansions go in the column they came from, so a name
+    # in a title keeps title weight instead of being demoted to body.
+    con.execute(
+        "INSERT INTO entry_fts(entry_id, title, summary, body, topics) VALUES (?,?,?,?,?)",
+        (rid,
+         r["title"] + " " + expand_identifiers(r["title"]),
+         r["summary"] + " " + expand_identifiers(r["summary"]),
+         r["body"] + " " + expand_identifiers(r["body"]),
+         " ".join(r["topics"])),
+    )
+
+    # One extra row per section, all carrying this record's id. Search
+    # deduplicates by id, so these add reachability without adding
+    # results: the record surfaces when any one of its findings
+    # matches, instead of only when the document as a whole does.
+    for heading, passage in split_sections(r["body"]):
+        con.execute(
+            "INSERT INTO entry_fts(entry_id, title, summary, body, topics)"
+            " VALUES (?,?,?,?,?)",
+            (rid,
+             f'{r["title"]} {heading} {expand_identifiers(heading)}',
+             "",
+             passage + " " + expand_identifiers(passage),
+             " ".join(r["topics"]) + " " + SECTION_MARKER),
+        )
+
+
 def rebuild(root: Path, strict: bool = False, quiet: bool = False) -> int:
     """Build the index from every valid record.
 
@@ -132,169 +212,102 @@ def rebuild(root: Path, strict: bool = False, quiet: bool = False) -> int:
     not take the rest of the archive offline. Use `validate` (or --strict) when
     a hard gate is wanted.
     """
-    # Refresh opted-in native links before taking the indexed snapshot. A
-    # navigation conflict must not take searchable memory offline.
-    from .obsidian import sync_graph
-    try:
-        sync_graph(root)
-    except (OSError, ValueError, UnicodeError) as error:
-        print(f"warning: Obsidian graph refresh failed: {error}. "
-              "Resolve it and run `oldhand obsidian` again.", file=sys.stderr)
-    # Fingerprint the same source snapshot that validation is about to parse.
-    # If a file changes during the build, the stored value intentionally stays
-    # old so ensure_db() detects the mismatch and repairs it on the next read.
-    source_fingerprint = archive_fingerprint(root)
-    records, errors, warnings = validate_records(root)
-
-    db = db_path(root)
-    db.parent.mkdir(parents=True, exist_ok=True)
-    fd, staging_name = tempfile.mkstemp(prefix=db.name + ".building.", dir=db.parent)
-    os.close(fd)
-    staging = Path(staging_name)
-
-    collections = discover_collections(root)
-    con = None
-    try:
-        con = sqlite3.connect(staging)
-        con.row_factory = sqlite3.Row
-        con.executescript(schema_path().read_text(encoding="utf-8"))
-
-        multi = len(collections) > 1
-        col_ids: dict[Path, str] = {}
-        for collection_root in collections:
-            cid = collection_id(root, collection_root)
-            col_ids[collection_root] = cid
-            kind = "workspace" if (multi and collection_root == root) else "repository"
-            con.execute(
-                "INSERT INTO collections(id, kind, name, root_path) VALUES (?,?,?,?)",
-                (cid, kind, collection_name(root, collection_root), str(collection_root)),
-            )
-
-        topic_ids: dict[tuple[str, str], int] = {}
-        for r in records:
-            meta = r["meta"]
-            rid = str(meta["id"])
-            cid = col_ids[r["collection_root"]]
-            rel_path = r["path"].relative_to(r["collection_root"]).as_posix()
-            expires = meta.get("expires_at")
-            if expires is not None:
-                expires = str(expires)
-
-            con.execute(
-                """INSERT INTO entries(
-                    id, collection_id, path, schema_version, title, entry_type,
-                    status, importance, scope, risk, durability, evidence,
-                    created_at, updated_at, expires_at, summary, body,
-                    content_hash, token_estimate
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    rid, cid, rel_path, int(meta.get("schema_version", 1)),
-                    r["title"], str(meta["type"]), str(meta["status"]),
-                    str(meta["importance"]), str(meta["scope"]), str(meta["risk"]),
-                    str(meta["durability"]), str(meta["evidence"]),
-                    str(meta["created_at"]), str(meta["updated_at"]), expires,
-                    r["summary"], r["body"], content_hash(r["text"]),
-                    token_estimate(r["body"]),
-                ),
-            )
-
-            for topic in r["topics"]:
-                key = topic.lower().strip().replace(" ", "-")
-                cache_key = (cid, key)
-                if cache_key not in topic_ids:
-                    con.execute(
-                        """INSERT OR IGNORE INTO topics(collection_id, topic_key, display_name)
-                           VALUES (?,?,?)""",
-                        (cid, key, topic),
-                    )
-                    row = con.execute(
-                        "SELECT id FROM topics WHERE collection_id=? AND topic_key=?",
-                        (cid, key),
-                    ).fetchone()
-                    topic_ids[cache_key] = int(row["id"])
-                con.execute(
-                    "INSERT OR IGNORE INTO entry_topics(entry_id, topic_id) VALUES (?,?)",
-                    (rid, topic_ids[cache_key]),
-                )
-
-            # Identifier expansions go in the column they came from, so a name
-            # in a title keeps title weight instead of being demoted to body.
-            con.execute(
-                "INSERT INTO entry_fts(entry_id, title, summary, body, topics) VALUES (?,?,?,?,?)",
-                (rid,
-                 r["title"] + " " + expand_identifiers(r["title"]),
-                 r["summary"] + " " + expand_identifiers(r["summary"]),
-                 r["body"] + " " + expand_identifiers(r["body"]),
-                 " ".join(r["topics"])),
-            )
-
-            # One extra row per section, all carrying this record's id. Search
-            # deduplicates by id, so these add reachability without adding
-            # results: the record surfaces when any one of its findings
-            # matches, instead of only when the document as a whole does.
-            for heading, passage in split_sections(r["body"]):
-                con.execute(
-                    "INSERT INTO entry_fts(entry_id, title, summary, body, topics)"
-                    " VALUES (?,?,?,?,?)",
-                    (rid,
-                     f'{r["title"]} {heading} {expand_identifiers(heading)}',
-                     "",
-                     passage + " " + expand_identifiers(passage),
-                     " ".join(r["topics"]) + " " + SECTION_MARKER),
-                )
-
-        # Relations are inserted after every entry exists, so file ordering
-        # cannot cause a spurious foreign-key failure. Targets that were skipped
-        # as invalid are dropped rather than aborting the build.
-        indexed_ids = {str(r["meta"]["id"]) for r in records}
-        for r in records:
-            rid = str(r["meta"]["id"])
-            for rtype, targets in r["relations"].items():
-                if rtype not in RELATION_TYPES:
-                    continue
-                for target in targets:
-                    if target not in indexed_ids:
-                        continue
-                    con.execute(
-                        """INSERT OR IGNORE INTO relations(
-                               source_entry_id, target_entry_id, relation_type)
-                           VALUES (?,?,?)""",
-                        (rid, target, rtype),
-                    )
-
-        # Link topic summaries where their first topic matches the topic key.
-        for r in records:
-            if str(r["meta"].get("type")) == "topic_summary" and r["topics"]:
-                key = r["topics"][0].lower().strip().replace(" ", "-")
-                con.execute(
-                    """UPDATE topics SET summary_entry_id=?
-                       WHERE collection_id=? AND topic_key=?""",
-                    (str(r["meta"]["id"]), col_ids[r["collection_root"]], key),
-                )
-
-        for key, value in (
-            ("schema", "1"),
-            ("oldhand_version", OLDHAND_VERSION),
-            ("skipped_count", str(len(errors))),
-            ("indexed_count", str(len(records))),
-            ("fingerprint", source_fingerprint),
-            ("built_at", datetime.now().astimezone().replace(microsecond=0).isoformat()),
-        ):
-            con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?,?)", (key, value))
-
-        con.commit()
-        for collection_root in collections:
-            generate_index(root, con, col_ids[collection_root], collection_root)
-        con.close()
-        os.replace(staging, db)
-    except BaseException:
-        if con is not None:
-            con.close()
+    with archive_lock(root, "index"):
+        # Refresh opted-in native links before taking the indexed snapshot. A
+        # navigation conflict must not take searchable memory offline.
+        from .obsidian import sync_graph
         try:
-            staging.unlink()
-        except OSError:
-            pass
-        raise
+            sync_graph(root)
+        except (OSError, ValueError, UnicodeError) as error:
+            print(f"warning: Obsidian graph refresh failed: {error}. "
+                  "Resolve it and run `oldhand obsidian` again.", file=sys.stderr)
+        # Fingerprint the same source snapshot that validation is about to parse.
+        # If a file changes during the build, the stored value intentionally stays
+        # old so ensure_db() detects the mismatch and repairs it on the next read.
+        source_fingerprint = archive_fingerprint(root)
+        records, errors, warnings = validate_records(root)
+
+        db = db_path(root)
+        db.parent.mkdir(parents=True, exist_ok=True)
+        fd, staging_name = tempfile.mkstemp(prefix=db.name + ".building.", dir=db.parent)
+        os.close(fd)
+        staging = Path(staging_name)
+
+        collections = discover_collections(root)
+        con = None
+        try:
+            con = sqlite3.connect(staging)
+            con.row_factory = sqlite3.Row
+            con.executescript(schema_path().read_text(encoding="utf-8"))
+
+            multi = len(collections) > 1
+            col_ids: dict[Path, str] = {}
+            for collection_root in collections:
+                cid = collection_id(root, collection_root)
+                col_ids[collection_root] = cid
+                kind = "workspace" if (multi and collection_root == root) else "repository"
+                con.execute(
+                    "INSERT INTO collections(id, kind, name, root_path) VALUES (?,?,?,?)",
+                    (cid, kind, collection_name(root, collection_root), str(collection_root)),
+                )
+
+            topic_ids: dict[tuple[str, str], int] = {}
+            for r in records:
+                _insert_record_rows(con, r, col_ids[r["collection_root"]], topic_ids)
+
+            # Relations are inserted after every entry exists, so file ordering
+            # cannot cause a spurious foreign-key failure. Targets that were skipped
+            # as invalid are dropped rather than aborting the build.
+            indexed_ids = {str(r["meta"]["id"]) for r in records}
+            for r in records:
+                rid = str(r["meta"]["id"])
+                for rtype, targets in r["relations"].items():
+                    if rtype not in RELATION_TYPES:
+                        continue
+                    for target in targets:
+                        if target not in indexed_ids:
+                            continue
+                        con.execute(
+                            """INSERT OR IGNORE INTO relations(
+                                   source_entry_id, target_entry_id, relation_type)
+                               VALUES (?,?,?)""",
+                            (rid, target, rtype),
+                        )
+
+            # Link topic summaries where their first topic matches the topic key.
+            for r in records:
+                if str(r["meta"].get("type")) == "topic_summary" and r["topics"]:
+                    key = r["topics"][0].lower().strip().replace(" ", "-")
+                    con.execute(
+                        """UPDATE topics SET summary_entry_id=?
+                           WHERE collection_id=? AND topic_key=?""",
+                        (str(r["meta"]["id"]), col_ids[r["collection_root"]], key),
+                    )
+
+            for key, value in (
+                ("schema", "1"),
+                ("oldhand_version", OLDHAND_VERSION),
+                ("tokenizer", TOKENIZER_SIGNATURE),
+                ("skipped_count", str(len(errors))),
+                ("indexed_count", str(len(records))),
+                ("fingerprint", source_fingerprint),
+                ("built_at", datetime.now().astimezone().replace(microsecond=0).isoformat()),
+            ):
+                con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?,?)", (key, value))
+
+            con.commit()
+            for collection_root in collections:
+                generate_index(root, con, col_ids[collection_root], collection_root)
+            con.close()
+            os.replace(staging, db)
+        except BaseException:
+            if con is not None:
+                con.close()
+            try:
+                staging.unlink()
+            except OSError:
+                pass
+            raise
 
     if not quiet:
         print(f"Rebuilt {display_path(root, db_path(root))} from {len(records)} "
@@ -372,16 +385,132 @@ def generate_index(root: Path, con: sqlite3.Connection, cid: str, collection_roo
         "\n".join(out), encoding="utf-8", newline="\n")
 
 
+def _try_incremental_sync(root: Path, con: sqlite3.Connection, source_fingerprint: str) -> bool:
+    """Apply delta updates to an existing healthy index when safe; return False to rebuild."""
+    if (root / "_topics" / ".oldhand.json").exists():
+        return False
+    if read_meta(con, "skipped_count", "0") not in ("", "0"):
+        return False
+    try:
+        with archive_lock(root, "index"):
+            collections = discover_collections(root)
+            col_ids = {c: collection_id(root, c) for c in collections}
+            expected_cols = {(cid, str(c)) for c, cid in col_ids.items()}
+            existing_cols = {
+                (str(row["id"]), str(row["root_path"]))
+                for row in con.execute("SELECT id, root_path FROM collections").fetchall()
+            }
+            if existing_cols != expected_cols:
+                return False
+
+            # Refresh the snapshot inside the lock so concurrent edits cannot be missed.
+            fresh_fingerprint = archive_fingerprint(root)
+            records, errors, _warnings = validate_records(root)
+            if errors:
+                return False
+
+            existing = {
+                str(row["id"]): (str(row["collection_id"]), str(row["path"]), str(row["content_hash"]))
+                for row in con.execute("SELECT id, collection_id, path, content_hash FROM entries").fetchall()
+            }
+            incoming: dict[str, tuple[str, str, str, dict]] = {}
+            for r in records:
+                rid = str(r["meta"]["id"])
+                cid = col_ids[r["collection_root"]]
+                rel_path = r["path"].relative_to(r["collection_root"]).as_posix()
+                incoming[rid] = (cid, rel_path, content_hash(r["text"]), r)
+
+            deleted_ids = set(existing) - set(incoming)
+            changed_ids = {
+                rid for rid, (cid, rel_path, chash, _r) in incoming.items()
+                if existing.get(rid) != (cid, rel_path, chash)
+            }
+            removed_or_changed = deleted_ids | changed_ids
+
+            if not removed_or_changed:
+                con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?,?)",
+                            ("fingerprint", fresh_fingerprint))
+                con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?,?)",
+                            ("built_at", datetime.now().astimezone().replace(microsecond=0).isoformat()))
+                con.commit()
+                return True
+
+            affected_cids = {existing[rid][0] for rid in deleted_ids if rid in existing}
+            affected_cids.update(incoming[rid][0] for rid in changed_ids)
+            affected_cids.update(existing[rid][0] for rid in changed_ids if rid in existing)
+
+            if con.in_transaction:
+                con.commit()
+            con.execute("BEGIN IMMEDIATE")
+            for rid in removed_or_changed:
+                con.execute("DELETE FROM entry_fts WHERE entry_id=?", (rid,))
+                con.execute("DELETE FROM entries WHERE id=?", (rid,))
+
+            topic_ids = {
+                (str(row["collection_id"]), str(row["topic_key"])): int(row["id"])
+                for row in con.execute("SELECT id, collection_id, topic_key FROM topics").fetchall()
+            }
+            for rid in changed_ids:
+                cid, _rel_path, _chash, r = incoming[rid]
+                _insert_record_rows(con, r, cid, topic_ids)
+
+            indexed_ids = set(incoming)
+            for rid, (_cid, _rel_path, _chash, r) in incoming.items():
+                for rtype, targets in r["relations"].items():
+                    if rtype not in RELATION_TYPES:
+                        continue
+                    for target in targets:
+                        if target not in indexed_ids:
+                            continue
+                        if rid in changed_ids or target in changed_ids:
+                            con.execute(
+                                """INSERT OR IGNORE INTO relations(
+                                       source_entry_id, target_entry_id, relation_type)
+                                   VALUES (?,?,?)""",
+                                (rid, target, rtype),
+                            )
+
+            con.execute("UPDATE topics SET summary_entry_id = NULL")
+            for r in records:
+                if str(r["meta"].get("type")) == "topic_summary" and r["topics"]:
+                    key = r["topics"][0].lower().strip().replace(" ", "-")
+                    con.execute(
+                        """UPDATE topics SET summary_entry_id=?
+                           WHERE collection_id=? AND topic_key=?""",
+                        (str(r["meta"]["id"]), col_ids[r["collection_root"]], key),
+                    )
+            con.execute("DELETE FROM topics WHERE id NOT IN (SELECT DISTINCT topic_id FROM entry_topics)")
+
+            for key, value in (
+                ("indexed_count", str(len(records))),
+                ("fingerprint", fresh_fingerprint),
+                ("built_at", datetime.now().astimezone().replace(microsecond=0).isoformat()),
+            ):
+                con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?,?)", (key, value))
+            con.commit()
+
+            for collection_root, cid in col_ids.items():
+                if cid in affected_cids:
+                    generate_index(root, con, cid, collection_root)
+            return True
+    except Exception:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        return False
+
+
 def ensure_db(root: Path) -> sqlite3.Connection:
     """Open the index, building it if absent or stale.
 
     A validation problem never reaches the caller as a failure: rebuild skips
     the offending record and the remaining archive stays queryable.
 
-    Staleness triggers a rebuild rather than a warning. A stale index answers
-    "No matching record", which reads exactly like "this knowledge does not
-    exist" - the one wrong answer a memory system must never give. A rebuild
-    costs a fraction of a second per few hundred records, so correctness wins.
+    Staleness triggers an incremental sync when safe or a full rebuild rather
+    than a warning. A stale index answers "No matching record", which reads
+    exactly like "this knowledge does not exist" - the one wrong answer a
+    memory system must never give.
     """
     if not db_path(root).exists():
         rebuild(root, strict=False, quiet=True)
@@ -391,15 +520,21 @@ def ensure_db(root: Path) -> sqlite3.Connection:
     stored = read_meta(con, "fingerprint")
     schema = read_meta(con, "schema")
     built_by = read_meta(con, "oldhand_version") or read_meta(con, "lore_version")
+    tokenizer = read_meta(con, "tokenizer")
     current = archive_fingerprint(root)
-    if schema != "1" or built_by != OLDHAND_VERSION or not stored or stored != current:
+    if schema != "1" or built_by != OLDHAND_VERSION or tokenizer != TOKENIZER_SIGNATURE or not stored:
         con.close()
-        if stored and stored != current:
-            print("note: memory Markdown changed since the last build; reindexing.",
-                  file=sys.stderr)
-        elif built_by and built_by != OLDHAND_VERSION:
+        if built_by and built_by != OLDHAND_VERSION:
             print(f"note: index was built by oldhand {built_by}; reindexing.",
                   file=sys.stderr)
+        rebuild(root, strict=False, quiet=True)
+        return connect(root)
+    if stored != current:
+        if _try_incremental_sync(root, con, current):
+            return con
+        con.close()
+        print("note: memory Markdown changed since the last build; reindexing.",
+              file=sys.stderr)
         rebuild(root, strict=False, quiet=True)
         return connect(root)
     return con

@@ -88,5 +88,5 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entry_fts USING fts5(
     summary,
     body,
     topics,
-    tokenize = 'unicode61 remove_diacritics 2'
+    tokenize = 'porter unicode61 remove_diacritics 2'
 );

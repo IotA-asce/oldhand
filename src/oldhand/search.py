@@ -11,10 +11,13 @@ import re
 import sys
 
 from .constants import (
+    BM25_SATURATION_K,
     DURABILITY_BOOST,
     EVIDENCE_BOOST,
     EVIDENCE_THRESHOLD,
+    GRAPH_EXPAND_DECAY,
     IMPORTANCE_BOOST,
+    QUERY_STOPWORDS,
     QUERY_WORD_RE,
     RELEVANCE_POOL,
     RETIRED_STATUSES,
@@ -27,6 +30,7 @@ from .constants import (
     TOPIC_BOOST_CAP,
     TOPIC_BOOST_PER_HIT,
 )
+from .records import is_expired
 from .workspace import display_path
 from .indexing import ensure_db, log_retrieval, warn_index_state
 
@@ -36,15 +40,63 @@ def fts_query(text: str) -> tuple[str, set[str]]:
     words = [w for w in words if len(w) > 1]
     if not words:
         raise ValueError("query contains no searchable terms")
-    escaped = [f'"{w.replace(chr(34), "")}"' for w in words]
-    return " OR ".join(escaped), set(words)
+    filtered = [w for w in words if w not in QUERY_STOPWORDS]
+    chosen = filtered or words
+    escaped = [f'"{w.replace(chr(34), "")}"' for w in chosen]
+    return " OR ".join(escaped), set(chosen)
+
+
+def _record_graph_context(con: Any, record_id: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Return active contradictions and causal/dependency context for a record."""
+    contradictions_by_id: dict[str, dict[str, str]] = {}
+    for row in con.execute(
+        """SELECT e.id, e.title, e.status, e.expires_at
+           FROM relations r
+           JOIN entries e ON e.id = CASE
+               WHEN r.source_entry_id = ? THEN r.target_entry_id
+               ELSE r.source_entry_id
+           END
+           WHERE r.relation_type = 'contradicts'
+             AND (r.source_entry_id = ? OR r.target_entry_id = ?)
+             AND e.status NOT IN ('superseded', 'deprecated')
+           ORDER BY e.id""",
+        (record_id, record_id, record_id),
+    ).fetchall():
+        if is_expired(row["expires_at"]):
+            continue
+        contradictions_by_id[str(row["id"])] = {
+            "id": str(row["id"]),
+            "title": str(row["title"]),
+            "status": str(row["status"]),
+        }
+
+    related_context: list[dict[str, str]] = []
+    for row in con.execute(
+        """SELECT r.relation_type, e.id, e.title, e.expires_at
+           FROM relations r
+           JOIN entries e ON e.id = r.target_entry_id
+           WHERE r.source_entry_id = ?
+             AND r.relation_type IN ('caused_by', 'depends_on')
+             AND e.status NOT IN ('superseded', 'deprecated')
+           ORDER BY r.relation_type, e.id""",
+        (record_id,),
+    ).fetchall():
+        if is_expired(row["expires_at"]):
+            continue
+        related_context.append({
+            "relation": str(row["relation_type"]),
+            "id": str(row["id"]),
+            "title": str(row["title"]),
+        })
+
+    return list(contradictions_by_id.values()), related_context
 
 
 def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
            collection: str | None, log: bool = True,
            entry_type: str | None = None, topic: str | None = None,
            json_output: bool = False, status: str | None = None,
-           importance: str | None = None) -> int:
+           importance: str | None = None, expand: bool = False) -> int:
     """Ranked search. `log=False` for internal callers.
 
     The retrieval log answers which records real work retrieves. `doctor` and
@@ -119,19 +171,27 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
         # alike, so the choice between them is deferred until after scoring.
         # Duplicates are harmless: the collapse below keeps the best.
         rows = [*relevance, *safety]
+        exclude_expired = not history and not status
+        if exclude_expired:
+            rows = [r for r in rows if not is_expired(r["expires_at"])]
 
         if not rows:
             # An empty result must not read like "this knowledge does not
             # exist". Say how much was actually searched and what vocabulary
             # the archive uses, so the agent can tell a real absence from a
             # wording miss and retry with the archive's own terms.
-            total = con.execute(
-                f"""SELECT COUNT(*) n FROM entries e
+            all_matching = con.execute(
+                f"""SELECT e.id, e.expires_at FROM entries e
                     JOIN collections c ON c.id=e.collection_id
                     WHERE 1=1 {status_clause} {collection_clause} {type_clause}
                     {importance_clause} {topic_clause}""",
                 tuple(params[1:]),
-            ).fetchone()["n"]
+            ).fetchall()
+            if exclude_expired:
+                active_ids = {str(r["id"]) for r in all_matching if not is_expired(r["expires_at"])}
+                total = len(active_ids)
+            else:
+                total = len(all_matching)
             # Busiest topics first, not alphabetical: the point is to show the
             # vocabulary the archive actually uses, and the first 15 by
             # alphabet are a random sample of it.
@@ -173,16 +233,17 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 log_retrieval(root, "search", query, [])
             return 0
 
-        # Normalise bm25 (more negative is a better match) onto 0..TEXT_WEIGHT
-        # across the whole candidate set, so textual relevance keeps its
-        # resolution instead of flattening to zero past an arbitrary rank.
-        strengths = [-float(r["bm"]) for r in rows]
-        lo, hi = min(strengths), max(strengths)
-        span = hi - lo
-
+        # Saturation transform over raw BM25 strength (-bm25 > 0) keeps scores
+        # query-independent so a single weak hit never gets 60/60 and a weak
+        # safety-net hit never distorts the scale of stronger matches.
         ranked = []
-        for row, strength in zip(rows, strengths):
-            text_score = TEXT_WEIGHT if span <= 0 else TEXT_WEIGHT * (strength - lo) / span
+        for row in rows:
+            strength = max(0.0, -float(row["bm"]))
+            text_score = (
+                TEXT_WEIGHT * (strength / (strength + BM25_SATURATION_K))
+                if strength > 0
+                else 0.0
+            )
             topics = {x.lower() for x in str(row["fts_topics"]).split()}
             from_section = SECTION_MARKER in topics
             topics.discard(SECTION_MARKER)
@@ -223,32 +284,87 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
             if rid not in best or item[0] > best[rid][0]:
                 best[rid] = item
         ranked = list(best.values())
-
         ranked.sort(key=lambda x: (-x[0], x[2]["title"].lower()))
-        ranked = ranked[:limit]
+
+        expanded_entries: list[tuple[float, bool, Any, dict[str, str] | None]] = [
+            (score, hard, r, None) for score, hard, r in ranked
+        ]
+        if expand and ranked:
+            seen_ids = {str(r["id"]) for _, _, r in ranked}
+            neighbor_best: dict[str, tuple[float, bool, Any, dict[str, str]]] = {}
+            filter_tail = tuple(params[1:])
+            for parent_score, _hard, parent_row in ranked[:limit]:
+                pid = str(parent_row["id"])
+                out_neighbors = con.execute(
+                    f"""SELECT e.*, c.name AS collection_name, r.relation_type AS via_rel
+                        FROM relations r
+                        JOIN entries e ON e.id = r.target_entry_id
+                        JOIN collections c ON c.id = e.collection_id
+                        WHERE r.source_entry_id = ?
+                          AND r.relation_type IN ('caused_by', 'depends_on')
+                          {status_clause} {collection_clause} {type_clause}
+                          {importance_clause} {topic_clause}""",
+                    (pid, *filter_tail),
+                ).fetchall()
+                in_neighbors = con.execute(
+                    f"""SELECT e.*, c.name AS collection_name, 'caused_by_reverse' AS via_rel
+                        FROM relations r
+                        JOIN entries e ON e.id = r.source_entry_id
+                        JOIN collections c ON c.id = e.collection_id
+                        WHERE r.target_entry_id = ?
+                          AND r.relation_type = 'caused_by'
+                          {status_clause} {collection_clause} {type_clause}
+                          {importance_clause} {topic_clause}""",
+                    (pid, *filter_tail),
+                ).fetchall()
+                for n_row in [*out_neighbors, *in_neighbors]:
+                    nid = str(n_row["id"])
+                    if nid in seen_ids:
+                        continue
+                    if exclude_expired and is_expired(n_row["expires_at"]):
+                        continue
+                    n_score = parent_score * GRAPH_EXPAND_DECAY
+                    n_hard = (
+                        n_row["importance"] == "critical"
+                        or (n_row["risk"] == "critical" and n_row["durability"] == "invariant")
+                    )
+                    via = {"relation": str(n_row["via_rel"]), "from_id": pid}
+                    if nid not in neighbor_best or n_score > neighbor_best[nid][0]:
+                        neighbor_best[nid] = (n_score, n_hard, n_row, via)
+            expanded_entries.extend(neighbor_best.values())
+            expanded_entries.sort(key=lambda x: (-x[0], x[2]["title"].lower()))
+
+        final_ranked = expanded_entries[:limit]
 
         multi = con.execute("SELECT COUNT(*) c FROM collections").fetchone()["c"] > 1
 
         if json_output:
             results = []
-            for score, hard, r in ranked:
+            for score, hard, r, via_graph in final_ranked:
                 topics = [row["display_name"] for row in con.execute(
                     """SELECT t.display_name FROM topics t
                        JOIN entry_topics et ON et.topic_id=t.id
                        WHERE et.entry_id=? ORDER BY t.display_name COLLATE NOCASE""",
                     (r["id"],),
                 ).fetchall()]
+                contradictions, related_context = _record_graph_context(con, str(r["id"]))
                 location = f"{r['collection_name']}/{r['path']}" if multi else r["path"]
-                results.append({
+                entry_payload = {
                     "id": r["id"], "title": r["title"], "type": r["entry_type"],
                     "status": r["status"], "importance": r["importance"],
                     "scope": r["scope"], "risk": r["risk"],
                     "durability": r["durability"], "evidence": r["evidence"],
+                    "expired": bool(is_expired(r["expires_at"])),
                     "topics": topics, "collection": r["collection_name"],
                     "path": location, "token_estimate": r["token_estimate"],
                     "score": round(score, 2), "critical": hard,
+                    "contradictions": contradictions,
+                    "related_context": related_context,
                     "summary": " ".join(str(r["summary"]).split()),
-                })
+                }
+                if via_graph is not None:
+                    entry_payload["via_graph"] = via_graph
+                results.append(entry_payload)
             print(json.dumps({
                 "query": query,
                 "filters": {
@@ -260,11 +376,16 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 "results": results,
             }, ensure_ascii=False, indent=2))
         else:
-            for i, (score, hard, r) in enumerate(ranked, 1):
+            for i, (score, hard, r, via_graph) in enumerate(final_ranked, 1):
                 marker = " !" if hard else ""
+                expired_tag = " | EXPIRED" if is_expired(r["expires_at"]) else ""
+                via_tag = (
+                    f" [via {via_graph['relation']} {via_graph['from_id']}]"
+                    if via_graph is not None else ""
+                )
                 print(
-                    f"{i}. [{r['importance'].upper()} | {r['status']} | {r['evidence']}]"
-                    f"{marker} {r['title']}"
+                    f"{i}. [{r['importance'].upper()} | {r['status']}{expired_tag} | {r['evidence']}]"
+                    f"{marker} {r['title']}{via_tag}"
                 )
                 print(f"   id: {r['id']}")
                 location = f"{r['collection_name']}/{r['path']}" if multi else r["path"]
@@ -273,13 +394,18 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                     f"   scope={r['scope']} risk={r['risk']} durability={r['durability']} "
                     f"~{r['token_estimate']} tokens score={score:.0f}"
                 )
+                contradictions, related_context = _record_graph_context(con, str(r["id"]))
+                for c_item in contradictions:
+                    print(f"   WARNING: contradicts {c_item['id']} ({c_item['title']})")
+                for rc in related_context[:3]:
+                    print(f"   related: {rc['relation']} {rc['id']} ({rc['title']})")
                 summary = " ".join(str(r["summary"]).split())
                 if len(summary) > 360:
                     summary = summary[:357] + "..."
                 print(f"   {summary}")
                 print()
         if log:
-            log_retrieval(root, "search", query, [str(r["id"]) for _, _, r in ranked])
+            log_retrieval(root, "search", query, [str(r["id"]) for _, _, r, _ in final_ranked])
         return 0
     finally:
         con.close()
@@ -422,12 +548,16 @@ def list_records(root: Path, history: bool, limit: int, entry_type: str | None,
         base = f"""FROM entries e
             JOIN collections c ON c.id=e.collection_id
             WHERE {where}"""
-        total = con.execute(f"SELECT COUNT(*) n {base}", tuple(params)).fetchone()["n"]
-        rows = con.execute(
+        all_rows = con.execute(
             f"""SELECT e.*, c.name AS collection_name {base}
-                ORDER BY e.title COLLATE NOCASE, e.id LIMIT ?""",
-            (*params, limit),
+                ORDER BY e.title COLLATE NOCASE, e.id""",
+            tuple(params),
         ).fetchall()
+        exclude_expired = not history and not status
+        if exclude_expired:
+            all_rows = [row for row in all_rows if not is_expired(row["expires_at"])]
+        total = len(all_rows)
+        rows = all_rows[:limit]
         records = []
         for row in rows:
             topics = [item["display_name"] for item in con.execute(
@@ -441,7 +571,8 @@ def list_records(root: Path, history: bool, limit: int, entry_type: str | None,
                 "type": row["entry_type"], "status": row["status"],
                 "importance": row["importance"], "scope": row["scope"],
                 "risk": row["risk"], "durability": row["durability"],
-                "evidence": row["evidence"], "topics": topics,
+                "evidence": row["evidence"], "expired": bool(is_expired(row["expires_at"])),
+                "topics": topics,
                 "collection": row["collection_name"], "path": row["path"],
                 "token_estimate": row["token_estimate"],
                 "updated_at": row["updated_at"], "summary": row["summary"],
@@ -459,9 +590,10 @@ def list_records(root: Path, history: bool, limit: int, entry_type: str | None,
             multi = con.execute("SELECT COUNT(*) c FROM collections").fetchone()["c"] > 1
             print(f"{total} record(s); showing {len(records)}.")
             for index, record in enumerate(records, 1):
+                expired_tag = " | EXPIRED" if record["expired"] else ""
                 print(
                     f"{index}. [{record['type']} | {record['importance']} | "
-                    f"{record['status']}] {record['title']}"
+                    f"{record['status']}{expired_tag}] {record['title']}"
                 )
                 print(f"   id: {record['id']}")
                 location = (f"{record['collection']}/{record['path']}"
@@ -903,7 +1035,7 @@ def doctor(root: Path, limit: int | None) -> int:
     con = ensure_db(root)
     try:
         rows = con.execute(
-            """SELECT e.id, e.title, e.summary, e.token_estimate, c.name AS coll
+            """SELECT e.id, e.title, e.summary, e.token_estimate, e.expires_at, c.name AS coll
                FROM entries e JOIN collections c ON c.id=e.collection_id
                WHERE e.status NOT IN ('superseded','deprecated')
                ORDER BY c.name, e.title"""
@@ -923,10 +1055,14 @@ def doctor(root: Path, limit: int | None) -> int:
     thin = []
     echo = []
     huge = []
+    expired_active = []
 
     for r in records:
         summary = " ".join(str(r["summary"]).split())
         title = str(r["title"])
+
+        if is_expired(r["expires_at"]):
+            expired_active.append(r)
 
         if len(summary) < 60:
             thin.append((r, len(summary)))
@@ -934,6 +1070,9 @@ def doctor(root: Path, limit: int | None) -> int:
             echo.append(r)
         if r["token_estimate"] and r["token_estimate"] > 2500:
             huge.append(r)
+
+        if is_expired(r["expires_at"]):
+            continue
 
         buf = io.StringIO()
         with redirect_stdout(buf), redirect_stderr(io.StringIO()):
@@ -950,12 +1089,17 @@ def doctor(root: Path, limit: int | None) -> int:
             unfindable.append((r, titles[0] if titles else ids[0]))
 
     n = len(records)
-    found = n - len(unfindable)
-    print(f"findability: {found}/{n} records are returned first for their own title "
-          f"({found/n:.0%})")
+    active_checked = n - len(expired_active)
+    found = max(0, active_checked - len(unfindable))
+    if active_checked:
+        print(f"findability: {found}/{active_checked} records are returned first for their own title "
+              f"({found/active_checked:.0%})")
+    else:
+        print("findability: 0/0 active non-expired records")
     print(f"thin summaries (under 60 chars): {len(thin)}")
     print(f"summaries that only restate the title: {len(echo)}")
     print(f"records over 2500 tokens: {len(huge)}")
+    print(f"expired active records: {len(expired_active)}")
 
     if unfindable:
         print()
@@ -1000,6 +1144,17 @@ def doctor(root: Path, limit: int | None) -> int:
         print()
         for r in sorted(huge, key=lambda x: -x["token_estimate"])[:10]:
             print(f"  {r['token_estimate']:>6} tok  {r['coll']}/{r['title'][:48]}")
+
+    if expired_active:
+        print()
+        print("EXPIRED ACTIVE RECORDS")
+        print("These records are past `expires_at` and excluded from default search.")
+        print("Retire them with `oldhand status <id> deprecated` or extend `expires_at`.")
+        print()
+        for r in expired_active[:20]:
+            print(f"  {r['coll']}/{r['title'][:52]}  (expires_at={r['expires_at']})")
+        if len(expired_active) > 20:
+            print(f"  ... and {len(expired_active) - 20} more")
 
     return 0
 

@@ -27,8 +27,8 @@ from .constants import (
     TYPE_DIRS,
     yaml,
 )
-from .workspace import _atomic_write, collection_name, discover_collections, display_path
-from .records import record_files
+from .workspace import _atomic_write, archive_lock, collection_name, discover_collections, display_path
+from .records import parse_expires_at, record_files
 from .validation import validate_records
 from .indexing import rebuild
 
@@ -184,21 +184,22 @@ def _render_record(record: dict[str, Any], meta: dict[str, Any]) -> str:
 
 def _publish_record_updates(root: Path, records: dict[str, dict[str, Any]],
                             updates: dict[str, dict[str, Any]]) -> bool:
-    originals = {rid: records[rid]["path"].read_bytes() for rid in updates}
-    try:
-        for rid, meta in updates.items():
-            rendered = _render_record(records[rid], meta).encode("utf-8")
-            _atomic_write(records[rid]["path"], rendered)
-        _, errors, _ = validate_records(root)
-        if errors:
-            raise ValueError("; ".join(errors))
-    except BaseException as error:
-        for rid, data in originals.items():
-            _atomic_write(records[rid]["path"], data)
-        print(f"Record update failed and was rolled back: {error}", file=sys.stderr)
-        return False
-    rebuild(root, strict=True, quiet=True)
-    return True
+    with archive_lock(root, "archive"):
+        originals = {rid: records[rid]["path"].read_bytes() for rid in updates}
+        try:
+            for rid, meta in updates.items():
+                rendered = _render_record(records[rid], meta).encode("utf-8")
+                _atomic_write(records[rid]["path"], rendered)
+            _, errors, _ = validate_records(root)
+            if errors:
+                raise ValueError("; ".join(errors))
+        except BaseException as error:
+            for rid, data in originals.items():
+                _atomic_write(records[rid]["path"], data)
+            print(f"Record update failed and was rolled back: {error}", file=sys.stderr)
+            return False
+        rebuild(root, strict=True, quiet=True)
+        return True
 
 
 def rename_record_id(root: Path, old_id: str, new_id: str) -> int:
@@ -600,6 +601,16 @@ def new_record(root: Path, args: argparse.Namespace) -> int:
     )
     verification = args.verification or "How this was established, and what was not verified."
     references = getattr(args, "references", None) or "-"
+    expires_raw = getattr(args, "expires_at", None)
+    if expires_raw:
+        try:
+            parse_expires_at(expires_raw)
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        expires_line = json.dumps(str(expires_raw).strip(), ensure_ascii=False)
+    else:
+        expires_line = "null"
 
     content = f"""---
 schema_version: 1
@@ -615,7 +626,7 @@ topics:
 {topic_lines}
 created_at: {now}
 updated_at: {now}
-expires_at: null
+expires_at: {expires_line}
 relations: {{}}
 ---
 

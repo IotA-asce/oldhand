@@ -2,11 +2,62 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from pathlib import Path
 import re
 from typing import Any
 
 from .constants import FRONTMATTER_RE, HEADING_RE, RELATION_TYPES, SECTION_RE, yaml
+
+
+def parse_expires_at(value: Any) -> tuple[bool, date | datetime] | None:
+    """Parse an optional `expires_at` scalar into (is_date_only, value).
+
+    YAML `safe_load` parses unquoted YYYY-MM-DD scalars as `datetime.date`
+    and unquoted timestamps as `datetime.datetime`. Both quoted strings and
+    native YAML date/datetime objects are supported.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("expires_at must be an ISO-8601 date or offset-aware datetime")
+        return False, value
+    if isinstance(value, date):
+        return True, value
+    if not isinstance(value, str):
+        raise ValueError("expires_at must be an ISO-8601 date or offset-aware datetime")
+    raw = value.strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        try:
+            return True, date.fromisoformat(raw)
+        except ValueError as error:
+            raise ValueError("expires_at must be an ISO-8601 date or offset-aware datetime") from error
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as error:
+        raise ValueError("expires_at must be an ISO-8601 date or offset-aware datetime") from error
+    if parsed.tzinfo is None or parsed.utcoffset() is None or "T" not in raw:
+        raise ValueError("expires_at must be an ISO-8601 date or offset-aware datetime")
+    return False, parsed
+
+
+def is_expired(value: Any, now: datetime | None = None) -> bool:
+    """Return True when `expires_at` is set, valid, and strictly in the past."""
+    try:
+        parsed = parse_expires_at(value)
+    except ValueError:
+        return False
+    if parsed is None:
+        return False
+    is_date_only, target = parsed
+    current = now if now is not None else datetime.now().astimezone()
+    if is_date_only:
+        return current.astimezone().date() > target
+    return current.astimezone() > target.astimezone()
 
 
 GRAPH_START = "<!-- oldhand:graph:start -->"

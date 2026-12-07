@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .workspace import archive_lock
+
 
 TRACE_SCHEMA_VERSION = 1
 TRACE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -254,27 +256,28 @@ def start_run(root: Path, task: str, evaluator: str, policy: str,
     if workers < 1:
         print("workers must be a positive integer", file=os.sys.stderr)
         return 2
-    path = run_path(root, run_id)
-    if path.exists():
-        print(f"Discovery run already exists: {run_id}", file=os.sys.stderr)
-        return 1
-    created = now_iso()
-    payload: dict[str, Any] = {
-        "schema_version": TRACE_SCHEMA_VERSION,
-        "id": run_id,
-        "task": task.strip(),
-        "evaluator": evaluator.strip(),
-        "policy": policy.strip(),
-        "goal": goal,
-        "max_workers": workers,
-        "workspace_ref": workspace_ref,
-        "status": "active",
-        "created_at": created,
-        "updated_at": created,
-        "finished_at": None,
-        "nodes": [],
-    }
-    _atomic_json(path, payload)
+    with archive_lock(root, "experience"):
+        path = run_path(root, run_id)
+        if path.exists():
+            print(f"Discovery run already exists: {run_id}", file=os.sys.stderr)
+            return 1
+        created = now_iso()
+        payload: dict[str, Any] = {
+            "schema_version": TRACE_SCHEMA_VERSION,
+            "id": run_id,
+            "task": task.strip(),
+            "evaluator": evaluator.strip(),
+            "policy": policy.strip(),
+            "goal": goal,
+            "max_workers": workers,
+            "workspace_ref": workspace_ref,
+            "status": "active",
+            "created_at": created,
+            "updated_at": created,
+            "finished_at": None,
+            "nodes": [],
+        }
+        _atomic_json(path, payload)
     receipt = {"created": True, "id": run_id, "path": str(path.relative_to(root)),
                "status": "active"}
     if json_output:
@@ -299,40 +302,41 @@ def add_attempt(root: Path, run_id: str, node_id: str, parent_id: str,
     if not proposal.strip():
         print("proposal cannot be empty", file=os.sys.stderr)
         return 2
-    try:
-        run = load_run(root, run_id)
-    except ValueError as error:
-        print(error, file=os.sys.stderr)
-        return 1
-    if run.get("status") != "active":
-        print(f"Discovery run is not active: {run_id}", file=os.sys.stderr)
-        return 1
-    nodes = run.get("nodes", [])
-    ids = {str(node.get("id")) for node in nodes if isinstance(node, dict)}
-    if node_id in ids:
-        print(f"Attempt already exists: {node_id}", file=os.sys.stderr)
-        return 1
-    if parent_id != "root" and parent_id not in ids:
-        print(f"Unknown parent attempt: {parent_id}", file=os.sys.stderr)
-        return 1
-    if parent_id != "root" and any(node.get("parent_id") == parent_id for node in nodes):
-        print(f"Non-root attempt already has a continuation: {parent_id}", file=os.sys.stderr)
-        return 1
-    created = now_iso()
-    node = {
-        "id": node_id,
-        "parent_id": parent_id,
-        "created_order": len(nodes) + 1,
-        "proposal": proposal.strip(),
-        "artifact_ref": artifact_ref,
-        "policy_version": policy_version or run.get("policy"),
-        "created_at": created,
-        "evaluation": None,
-    }
-    nodes.append(node)
-    run["nodes"] = nodes
-    run["updated_at"] = created
-    _atomic_json(run_path(root, run_id), run)
+    with archive_lock(root, "experience"):
+        try:
+            run = load_run(root, run_id)
+        except ValueError as error:
+            print(error, file=os.sys.stderr)
+            return 1
+        if run.get("status") != "active":
+            print(f"Discovery run is not active: {run_id}", file=os.sys.stderr)
+            return 1
+        nodes = run.get("nodes", [])
+        ids = {str(node.get("id")) for node in nodes if isinstance(node, dict)}
+        if node_id in ids:
+            print(f"Attempt already exists: {node_id}", file=os.sys.stderr)
+            return 1
+        if parent_id != "root" and parent_id not in ids:
+            print(f"Unknown parent attempt: {parent_id}", file=os.sys.stderr)
+            return 1
+        if parent_id != "root" and any(node.get("parent_id") == parent_id for node in nodes):
+            print(f"Non-root attempt already has a continuation: {parent_id}", file=os.sys.stderr)
+            return 1
+        created = now_iso()
+        node = {
+            "id": node_id,
+            "parent_id": parent_id,
+            "created_order": len(nodes) + 1,
+            "proposal": proposal.strip(),
+            "artifact_ref": artifact_ref,
+            "policy_version": policy_version or run.get("policy"),
+            "created_at": created,
+            "evaluation": None,
+        }
+        nodes.append(node)
+        run["nodes"] = nodes
+        run["updated_at"] = created
+        _atomic_json(run_path(root, run_id), run)
     receipt = {"created": True, "run_id": run_id, "node": node}
     if json_output:
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
@@ -359,34 +363,35 @@ def evaluate_attempt(root: Path, run_id: str, node_id: str, score: float,
     if outcome not in ("success", "failure", "error"):
         print("outcome must be success, failure, or error", file=os.sys.stderr)
         return 2
-    try:
-        run = load_run(root, run_id)
-    except ValueError as error:
-        print(error, file=os.sys.stderr)
-        return 1
-    if run.get("status") != "active":
-        print(f"Discovery run is not active: {run_id}", file=os.sys.stderr)
-        return 1
-    node = next((item for item in run.get("nodes", []) if item.get("id") == node_id), None)
-    if node is None:
-        print(f"Unknown attempt: {node_id}", file=os.sys.stderr)
-        return 1
-    if node.get("evaluation") is not None:
-        print(f"Attempt is already evaluated: {node_id}", file=os.sys.stderr)
-        return 1
-    evaluated = now_iso()
-    evaluation = {
-        "score": score,
-        "correct": correct,
-        "outcome": outcome,
-        "cost": cost,
-        "duration_ms": duration_ms,
-        "diagnostics_ref": diagnostics_ref,
-        "evaluated_at": evaluated,
-    }
-    node["evaluation"] = evaluation
-    run["updated_at"] = evaluated
-    _atomic_json(run_path(root, run_id), run)
+    with archive_lock(root, "experience"):
+        try:
+            run = load_run(root, run_id)
+        except ValueError as error:
+            print(error, file=os.sys.stderr)
+            return 1
+        if run.get("status") != "active":
+            print(f"Discovery run is not active: {run_id}", file=os.sys.stderr)
+            return 1
+        node = next((item for item in run.get("nodes", []) if item.get("id") == node_id), None)
+        if node is None:
+            print(f"Unknown attempt: {node_id}", file=os.sys.stderr)
+            return 1
+        if node.get("evaluation") is not None:
+            print(f"Attempt is already evaluated: {node_id}", file=os.sys.stderr)
+            return 1
+        evaluated = now_iso()
+        evaluation = {
+            "score": score,
+            "correct": correct,
+            "outcome": outcome,
+            "cost": cost,
+            "duration_ms": duration_ms,
+            "diagnostics_ref": diagnostics_ref,
+            "evaluated_at": evaluated,
+        }
+        node["evaluation"] = evaluation
+        run["updated_at"] = evaluated
+        _atomic_json(run_path(root, run_id), run)
     receipt = {"updated": True, "run_id": run_id, "node_id": node_id,
                "evaluation": evaluation}
     if json_output:
@@ -398,32 +403,33 @@ def evaluate_attempt(root: Path, run_id: str, node_id: str, score: float,
 
 
 def finish_run(root: Path, run_id: str, json_output: bool = False) -> int:
-    valid, errors = validate_runs(root, run_id)
-    if errors:
-        for error in errors:
-            print(error, file=os.sys.stderr)
-        return 1
-    run = valid[0]
-    if run.get("status") == "completed":
-        print(f"Discovery run is already completed: {run_id}")
-        return 0
-    if not run.get("nodes"):
-        print("Cannot finish a run with no attempts.", file=os.sys.stderr)
-        return 1
-    incomplete = [node["id"] for node in run["nodes"] if node.get("evaluation") is None]
-    if incomplete:
-        print(f"Unevaluated attempts: {', '.join(incomplete)}", file=os.sys.stderr)
-        return 1
-    finished = now_iso()
-    run["status"] = "completed"
-    run["updated_at"] = finished
-    run["finished_at"] = finished
-    post_errors = validate_run_payload(run, str(run_path(root, run_id).relative_to(root)))
-    if post_errors:
-        for error in post_errors:
-            print(error, file=os.sys.stderr)
-        return 1
-    _atomic_json(run_path(root, run_id), run)
+    with archive_lock(root, "experience"):
+        valid, errors = validate_runs(root, run_id)
+        if errors:
+            for error in errors:
+                print(error, file=os.sys.stderr)
+            return 1
+        run = valid[0]
+        if run.get("status") == "completed":
+            print(f"Discovery run is already completed: {run_id}")
+            return 0
+        if not run.get("nodes"):
+            print("Cannot finish a run with no attempts.", file=os.sys.stderr)
+            return 1
+        incomplete = [node["id"] for node in run["nodes"] if node.get("evaluation") is None]
+        if incomplete:
+            print(f"Unevaluated attempts: {', '.join(incomplete)}", file=os.sys.stderr)
+            return 1
+        finished = now_iso()
+        run["status"] = "completed"
+        run["updated_at"] = finished
+        run["finished_at"] = finished
+        post_errors = validate_run_payload(run, str(run_path(root, run_id).relative_to(root)))
+        if post_errors:
+            for error in post_errors:
+                print(error, file=os.sys.stderr)
+            return 1
+        _atomic_json(run_path(root, run_id), run)
     receipt = {"completed": True, "id": run_id, "attempts": len(run["nodes"]),
                "finished_at": finished}
     if json_output:

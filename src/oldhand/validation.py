@@ -17,7 +17,7 @@ from .constants import (
     STATUSES,
 )
 from .workspace import discover_collections, display_path
-from .records import parse_record, record_files
+from .records import parse_expires_at, parse_record, record_files
 
 
 def validate_records(root: Path) -> tuple[list[dict[str, Any]], list[str], list[str]]:
@@ -80,6 +80,11 @@ def validate_records(root: Path) -> tuple[list[dict[str, Any]], list[str], list[
                 reject(p, "missing or empty '## Summary' section")
             if "knowledge" not in r["sections"]:
                 reject(p, "missing '## Knowledge' section")
+
+            try:
+                parse_expires_at(meta.get("expires_at"))
+            except ValueError as e:
+                reject(p, str(e))
 
             for rtype, targets in r["relations"].items():
                 if rtype not in RELATION_TYPES:

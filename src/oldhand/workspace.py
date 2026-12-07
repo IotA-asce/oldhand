@@ -2,12 +2,79 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import tempfile
+import threading
 from pathlib import Path
 import hashlib
 import os
+from typing import Any, Iterator
 
 from .constants import PRUNE_DIRS
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+_LOCK_GUARD = threading.Lock()
+_THREAD_RLOCKS: dict[Path, threading.RLock] = {}
+_ACTIVE_LOCKS: dict[tuple[Path, int], list[Any]] = {}
+
+
+@contextmanager
+def archive_lock(root: Path, name: str = "archive") -> Iterator[None]:
+    """Cross-platform, thread-safe, same-thread-reentrant advisory lock under `.oldhand/`."""
+    lock_dir = root / ".oldhand"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = (lock_dir / f"{name}.lock").resolve()
+    with _LOCK_GUARD:
+        rlock = _THREAD_RLOCKS.get(lock_path)
+        if rlock is None:
+            rlock = threading.RLock()
+            _THREAD_RLOCKS[lock_path] = rlock
+    rlock.acquire()
+    key = (lock_path, threading.get_ident())
+    try:
+        entry = _ACTIVE_LOCKS.get(key)
+        if entry is not None:
+            entry[1] += 1
+        else:
+            fh = lock_path.open("a+b")
+            try:
+                if os.name == "nt":
+                    fh.seek(0, os.SEEK_END)
+                    if fh.tell() == 0:
+                        fh.write(b"\0")
+                        fh.flush()
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            except BaseException:
+                fh.close()
+                raise
+            _ACTIVE_LOCKS[key] = [fh, 1]
+        yield
+    finally:
+        try:
+            entry = _ACTIVE_LOCKS.get(key)
+            if entry is not None:
+                entry[1] -= 1
+                if entry[1] <= 0:
+                    fh = entry[0]
+                    _ACTIVE_LOCKS.pop(key, None)
+                    try:
+                        if os.name == "nt":
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
+        finally:
+            rlock.release()
 
 
 def workspace_root(explicit: str | None) -> Path:

@@ -28,9 +28,7 @@
         "synthetic_payment_idempotency"
       ],
       "returned_ids": [
-        "synthetic_payment_idempotency",
-        "synthetic_auth_cache_is_principal_scoped",
-        "synthetic_migrations_are_explicit"
+        "synthetic_payment_idempotency"
       ]
     },
     {
@@ -41,8 +39,7 @@
         "synthetic_migrations_are_explicit"
       ],
       "returned_ids": [
-        "synthetic_migrations_are_explicit",
-        "synthetic_auth_cache_is_principal_scoped"
+        "synthetic_migrations_are_explicit"
       ]
     },
     {
@@ -55,8 +52,7 @@
       "returned_ids": [
         "synthetic_feature_flag_retirement",
         "synthetic_payment_idempotency",
-        "synthetic_config_replaces_defaults",
-        "synthetic_billing_uses_utc"
+        "synthetic_config_replaces_defaults"
       ]
     },
     {
@@ -67,11 +63,7 @@
         "synthetic_billing_uses_utc"
       ],
       "returned_ids": [
-        "synthetic_billing_uses_utc",
-        "synthetic_auth_cache_is_principal_scoped",
-        "synthetic_payment_idempotency",
-        "synthetic_config_replaces_defaults",
-        "synthetic_migrations_are_explicit"
+        "synthetic_billing_uses_utc"
       ]
     },
     {

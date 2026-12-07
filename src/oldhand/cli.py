@@ -92,6 +92,7 @@ from .harness import (
 # presented before the split. Importers and tests refer to these names
 # through this module.
 from .constants import (  # noqa: F401,E402
+    BM25_SATURATION_K,
     CRITICAL_SHARE_LIMIT,
     DIRECT_STATUSES,
     DURABILITY,
@@ -101,12 +102,14 @@ from .constants import (  # noqa: F401,E402
     EVIDENCE_BOOST,
     EVIDENCE_THRESHOLD,
     FRONTMATTER_RE,
+    GRAPH_EXPAND_DECAY,
     HEADING_RE,
     IMPORTANCE,
     IMPORTANCE_BOOST,
     LORE_DIR,
     MAX_METADATA_BOOST,
     PRUNE_DIRS,
+    QUERY_STOPWORDS,
     QUERY_WORD_RE,
     RECORD_ID_RE,
     RELATION_TYPES,
@@ -126,12 +129,14 @@ from .constants import (  # noqa: F401,E402
     STATUSES,
     STATUS_BOOST,
     TEXT_WEIGHT,
+    TOKENIZER_SIGNATURE,
     TOPIC_BOOST_CAP,
     TOPIC_BOOST_PER_HIT,
     TYPE_DIRS,
     yaml,
 )
 from .workspace import (  # noqa: F401,E402
+    archive_lock,
     collection_id,
     collection_name,
     db_path,
@@ -141,7 +146,9 @@ from .workspace import (  # noqa: F401,E402
     workspace_root,
 )
 from .records import (  # noqa: F401,E402
+    is_expired,
     normalize_relations,
+    parse_expires_at,
     parse_record,
     parse_sections,
     record_files,
@@ -154,6 +161,7 @@ from .indexing import (  # noqa: F401,E402
     _IDENT,
     _MIN_SECTION_CHARS,
     _STRUCTURAL_HEADING,
+    _try_incremental_sync,
     archive_fingerprint,
     connect,
     content_hash,
@@ -342,6 +350,8 @@ def main() -> int:
                           help="restrict to one exact status")
     p_search.add_argument("--importance", choices=sorted(IMPORTANCE),
                           help="restrict to one exact importance level")
+    p_search.add_argument("--expand", action="store_true",
+                          help="include 1-hop active caused_by/depends_on neighbors")
     p_search.add_argument("--json", dest="json_output", action="store_true",
                           help="emit one machine-readable JSON document")
 
@@ -393,6 +403,7 @@ def main() -> int:
     p_new.add_argument("--summary")
     p_new.add_argument("--knowledge")
     p_new.add_argument("--verification")
+    p_new.add_argument("--expires-at", help="optional ISO-8601 expiry date or offset-aware datetime")
     p_new.add_argument("--collection", help="target collection name (default: workspace root)")
     p_new.add_argument("--json", dest="json_output", action="store_true",
                        help="emit one machine-readable JSON document")
@@ -579,7 +590,7 @@ def _dispatch(args, root: Path) -> int:
         return search(root, args.query, args.history, args.limit, args.scope, args.collection,
                       entry_type=args.entry_type, topic=args.topic,
                       json_output=args.json_output, status=args.status,
-                      importance=args.importance)
+                      importance=args.importance, expand=args.expand)
     if args.command == "show":
         return show(root, args.id, json_output=args.json_output)
     if args.command == "backlinks":

@@ -1559,6 +1559,262 @@ class LoreTests(unittest.TestCase):
             self.assertEqual(result.stdout, f"oldhand {oldhand.OLDHAND_VERSION}\n")
             self.assertEqual(result.stderr, "")
 
+    def _write_custom_record(self, name, summary="A useful testing finding.",
+                             knowledge="Known facts.", **changes):
+        meta = dict(schema_version=1, id=name, type="lesson", status="current",
+                    importance="normal", scope="repository", risk="low",
+                    durability="long_lived", evidence="verified", topics=["testing"],
+                    created_at="2026-09-17T00:00:00+00:00",
+                    updated_at="2026-09-17T00:00:00+00:00", relations={})
+        meta.update(changes)
+        path = self.root / "memory" / f"{name}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "---\n" + yaml.safe_dump(meta) + f"---\n\n# {name}\n\n"
+            f"## Summary\n\n{summary}\n\n## Knowledge\n\n{knowledge}\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_fts_query_strips_stopwords_and_falls_back_when_all_stopwords(self):
+        fq, qwords = oldhand.fts_query("why did the gateway retry for this")
+        self.assertEqual(qwords, {"gateway", "retry"})
+        self.assertNotIn('"why"', fq)
+        self.assertNotIn('"the"', fq)
+        self.assertNotIn('"for"', fq)
+
+        fq_only_stop, qwords_only_stop = oldhand.fts_query("why for the")
+        self.assertEqual(qwords_only_stop, {"why", "for", "the"})
+        self.assertIn('"why"', fq_only_stop)
+
+    def test_saturation_bm25_prevents_single_hit_ceiling_and_outlier_distortion(self):
+        for i in range(8):
+            self._write_custom_record(
+                f"bg_{i}",
+                summary=f"Routine service note {i} on telemetry and logging.",
+                knowledge=f"Background engineering note {i}.",
+            )
+        self._write_custom_record(
+            "exact",
+            summary="Database connection pool exhaustion causes timeout during failover.",
+            knowledge="Exact failure mode of the database connection pool.",
+        )
+        self._write_custom_record(
+            "unrelated_critical",
+            importance="critical",
+            summary="Always pin the kafka partition key for billing events.",
+            knowledge="Notice the word timeout appears once at the end of a long note.",
+        )
+        rc = oldhand.search(self.root, "database connection pool timeout",
+                            history=False, limit=5, scope=None,
+                            collection=None, log=False, json_output=True)
+        self.assertEqual(rc, 0)
+        payload = json.loads(self.output.getvalue())
+        self.assertEqual(payload["results"][0]["id"], "exact")
+        # Neither hit gets a flat 60.0 ceiling just for being the min or max in pool
+        self.assertLess(payload["results"][1]["score"], 60.0)
+        self.assertGreater(payload["results"][0]["score"], payload["results"][1]["score"])
+        self.assertEqual(oldhand.selftest(), 0)
+
+    def test_porter_stemming_matches_inflected_forms(self):
+        self._write_custom_record(
+            "retry_policy",
+            summary="Transient gateway retry behavior under rate limits.",
+            knowledge="Clients should retry idempotent requests with jitter.",
+        )
+        self._write_custom_record(
+            "cache_scope",
+            summary="Authorization caching must remain principal-scoped.",
+            knowledge="Never share cached authorization entries across principals.",
+        )
+        rc1 = oldhand.search(self.root, "retries", history=False, limit=5,
+                             scope=None, collection=None, log=False, json_output=True)
+        self.assertEqual(rc1, 0)
+        p1 = json.loads(self.output.getvalue())
+        self.assertEqual([r["id"] for r in p1["results"]], ["retry_policy"])
+
+        self.output.seek(0)
+        self.output.truncate()
+        rc2 = oldhand.search(self.root, "cache", history=False, limit=5,
+                             scope=None, collection=None, log=False, json_output=True)
+        self.assertEqual(rc2, 0)
+        p2 = json.loads(self.output.getvalue())
+        self.assertEqual([r["id"] for r in p2["results"]], ["cache_scope"])
+
+    def test_expires_at_validation_exclusion_and_diagnostics(self):
+        self._write_custom_record("bad_exp", expires_at="not-a-date")
+        valid, errors, _ = oldhand.validate_records(self.root)
+        self.assertEqual(valid, [])
+        self.assertTrue(any("expires_at" in e for e in errors))
+        (self.root / "memory" / "bad_exp.md").unlink()
+
+        self._write_custom_record(
+            "expired_note",
+            expires_at="2020-01-01",
+            summary="Temporary workaround for legacy gateway retries.",
+        )
+        self._write_custom_record(
+            "live_note",
+            expires_at="2099-01-01",
+            summary="Long-lived guidance for gateway retries.",
+        )
+        self.assertEqual(oldhand.rebuild(self.root, quiet=True), 0)
+
+        # Default search excludes expired records
+        rc = oldhand.search(self.root, "gateway retries", history=False, limit=5,
+                            scope=None, collection=None, log=False, json_output=True)
+        self.assertEqual(rc, 0)
+        default_res = json.loads(self.output.getvalue())
+        self.assertEqual([r["id"] for r in default_res["results"]], ["live_note"])
+        self.assertFalse(default_res["results"][0]["expired"])
+
+        # --history includes expired records and flags them
+        self.output.seek(0)
+        self.output.truncate()
+        rc = oldhand.search(self.root, "gateway retries", history=True, limit=5,
+                            scope=None, collection=None, log=False, json_output=True)
+        self.assertEqual(rc, 0)
+        hist_res = {r["id"]: r for r in json.loads(self.output.getvalue())["results"]}
+        self.assertIn("expired_note", hist_res)
+        self.assertTrue(hist_res["expired_note"]["expired"])
+
+        # list excludes expired by default, includes with --history
+        self.output.seek(0)
+        self.output.truncate()
+        oldhand.list_records(self.root, history=False, limit=50, entry_type=None,
+                             topic=None, collection=None, json_output=True)
+        self.assertEqual([r["id"] for r in json.loads(self.output.getvalue())["records"]],
+                         ["live_note"])
+
+        # doctor and conflicts both flag expired active records
+        self.output.seek(0)
+        self.output.truncate()
+        oldhand.doctor(self.root, limit=None)
+        self.assertIn("expired active records: 1", self.output.getvalue())
+
+        self.output.seek(0)
+        self.output.truncate()
+        oldhand.conflicts(self.root, threshold=0.35)
+        con_out = self.output.getvalue()
+        self.assertIn("expired, status current       : 1", con_out)
+        self.assertIn("EXPIRED BUT STILL MARKED CURRENT", con_out)
+
+    def test_search_surfaces_contradictions_related_context_and_expand(self):
+        self._write_custom_record(
+            "symptom",
+            summary="Checkout requests fail with 504 timeouts during spikes.",
+            relations={"caused_by": ["root_cause"], "contradicts": ["rival"]},
+        )
+        self._write_custom_record(
+            "root_cause",
+            summary="Connection pool exhaustion blocks worker threads.",
+            relations={},
+        )
+        self._write_custom_record(
+            "rival",
+            summary="Legacy claim that payment pages stay instant under load.",
+            relations={},
+        )
+        self.assertEqual(oldhand.rebuild(self.root, quiet=True), 0)
+
+        # Standard search surfaces contradictions & related_context without adding root_cause to results
+        rc = oldhand.search(self.root, "checkout 504", history=False, limit=5,
+                            scope=None, collection=None, log=False, json_output=True)
+        self.assertEqual(rc, 0)
+        p = json.loads(self.output.getvalue())
+        self.assertEqual([r["id"] for r in p["results"]], ["symptom"])
+        self.assertEqual([c["id"] for c in p["results"][0]["contradictions"]], ["rival"])
+        self.assertEqual(p["results"][0]["related_context"][0]["id"], "root_cause")
+
+        # --expand pulls active 1-hop caused_by neighbor into results
+        self.output.seek(0)
+        self.output.truncate()
+        rc = oldhand.search(self.root, "checkout 504", history=False, limit=5,
+                            scope=None, collection=None, log=False, json_output=True,
+                            expand=True)
+        self.assertEqual(rc, 0)
+        p_exp = json.loads(self.output.getvalue())
+        ids = [r["id"] for r in p_exp["results"]]
+        self.assertEqual(ids, ["symptom", "root_cause"])
+        self.assertEqual(p_exp["results"][1]["via_graph"],
+                         {"relation": "caused_by", "from_id": "symptom"})
+
+    def test_incremental_sync_updates_delta_and_preserves_incoming_relations(self):
+        p_target = self._write_custom_record(
+            "target",
+            summary="Original target summary about payment retries.",
+        )
+        self._write_custom_record(
+            "source",
+            summary="Source depends on target behavior.",
+            relations={"depends_on": ["target"]},
+        )
+        self.assertEqual(oldhand.rebuild(self.root, quiet=True), 0)
+
+        # Modify target on disk; ensure_db should use incremental sync without full rebuild()
+        p_target.write_text(
+            p_target.read_text(encoding="utf-8").replace(
+                "Original target summary", "Updated target summary"
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(indexing, "rebuild", wraps=indexing.rebuild) as mock_rebuild:
+            with contextlib.closing(oldhand.ensure_db(self.root)) as con:
+                row = con.execute("SELECT summary FROM entries WHERE id='target'").fetchone()
+                self.assertIn("Updated target summary", row["summary"])
+                rel = con.execute(
+                    "SELECT * FROM relations WHERE source_entry_id='source' AND target_entry_id='target'"
+                ).fetchone()
+                self.assertIsNotNone(rel)
+                self.assertEqual(
+                    oldhand.read_meta(con, "fingerprint"),
+                    oldhand.archive_fingerprint(self.root),
+                )
+        mock_rebuild.assert_not_called()
+
+        # Tokenizer mismatch must still force full rebuild()
+        with contextlib.closing(oldhand.connect(self.root)) as con:
+            con.execute("UPDATE index_meta SET value='legacy' WHERE key='tokenizer'")
+            con.commit()
+        with mock.patch.object(indexing, "rebuild", wraps=indexing.rebuild) as mock_rebuild:
+            with contextlib.closing(oldhand.ensure_db(self.root)) as con:
+                self.assertEqual(oldhand.read_meta(con, "tokenizer"),
+                                 oldhand.TOKENIZER_SIGNATURE)
+        mock_rebuild.assert_called_once_with(self.root, strict=False, quiet=True)
+
+    def test_archive_lock_is_reentrant_and_serializes_threads(self):
+        import threading
+        events = []
+        with oldhand.archive_lock(self.root, "test"):
+            with oldhand.archive_lock(self.root, "test"):
+                events.append("nested")
+        self.assertEqual(events, ["nested"])
+
+        order = []
+        entered_first = threading.Event()
+
+        def worker_a():
+            with oldhand.archive_lock(self.root, "shared"):
+                order.append("a_start")
+                entered_first.set()
+                import time
+                time.sleep(0.05)
+                order.append("a_end")
+
+        def worker_b():
+            entered_first.wait(timeout=2.0)
+            with oldhand.archive_lock(self.root, "shared"):
+                order.append("b_start")
+                order.append("b_end")
+
+        ta = threading.Thread(target=worker_a)
+        tb = threading.Thread(target=worker_b)
+        ta.start()
+        tb.start()
+        ta.join(timeout=5.0)
+        tb.join(timeout=5.0)
+        self.assertEqual(order, ["a_start", "a_end", "b_start", "b_end"])
+
 
 if __name__ == "__main__":
     unittest.main()

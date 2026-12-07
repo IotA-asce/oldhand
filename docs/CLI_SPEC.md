@@ -194,11 +194,12 @@ the path shown by `stats` (`.` relative, for example `services/catalog`).
 
 Default search:
 
-- uses SQLite FTS5 rather than asking the LLM to scan files;
-- excludes `superseded` and `deprecated` records;
+- uses SQLite FTS5 (`porter unicode61 remove_diacritics 2`) rather than asking the LLM to scan files;
+- filters English query stopwords (falling back cleanly when a query contains only stopwords);
+- excludes `superseded`, `deprecated`, and expired (`expires_at` in the past) records unless `--history` or `--status` is specified;
+- surfaces active `contradicts` warnings and `caused_by`/`depends_on` context inline, with optional `--expand` for 1-hop active causal/dependency neighbor expansion;
 - returns ranked summaries rather than full bodies;
-- combines textual relevance with topic, importance, risk, durability, status,
-  and optional scope;
+- combines query-independent saturated BM25 relevance with topic, importance, risk, durability, status, and optional scope;
 - gives recency no authority in v1.
 
 Use `--type <type>` to restrict results to one record type, such as
@@ -284,8 +285,7 @@ The safety pass exists because a bounded pool alone silently breaks the
 record that matches the query but ranks below the pool cut would never be
 considered at all.
 
-BM25 relevance is normalised across the merged candidate set onto a 0 to 60
-range. Metadata contributes at most 44 on top, and that ceiling is deliberate:
+BM25 relevance is transformed via a query-independent saturation curve (`60 * strength / (strength + 4.0)`) onto a 0 to 60 range. Metadata contributes at most 44 on top, and that ceiling is deliberate:
 **metadata breaks ties between comparable matches, it never decides the
 ranking.** Criticality is a scoring weight and a display marker (`!`), not a
 sort key.

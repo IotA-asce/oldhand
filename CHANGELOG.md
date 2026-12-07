@@ -10,6 +10,17 @@ released versions.
 
 ### Added
 
+- Cross-platform re-entrant advisory file locking (`archive_lock`) protecting
+  archive mutations, index rebuild/sync, experience trace updates, and daily
+  metrics snapshots.
+- Incremental SQLite delta indexing (`_try_incremental_sync`) when Markdown
+  files change between reads without version/tokenizer/schema shifts.
+- Active `expires_at` validation and enforcement across `search`, `list`,
+  `doctor`, `conflicts`, and `new --expires-at`.
+- Graph-aware `search` output: inline active `contradicts` warnings,
+  `caused_by`/`depends_on` `related_context`, and opt-in `--expand` for 1-hop
+  neighbor inclusion.
+
 - Inclusive `oldhand metrics --since YYYY-MM-DD --until YYYY-MM-DD` reports
   and exports, with missing daily snapshots marked as unknown coverage.
 - Metrics log existence, valid/malformed/blank row counts and observed date bounds,
@@ -20,6 +31,11 @@ released versions.
 - Installed-wheel create/find/retire walkthrough validation for the guide.
 
 ### Changed
+
+- FTS5 indexing now uses `porter unicode61 remove_diacritics 2` stemming,
+  query stopword filtering, and query-independent BM25 saturation scoring
+  (synthetic benchmark `recall@1/3/5` and `MRR@5` stay `1.0` with stopword
+  noise removed from `returned_ids`).
 
 - Metrics now label available-log totals and distinct-record open rates with
   exact numerators; tiny nonzero rates retain precision. Additive schema-2

@@ -32,7 +32,8 @@ from .constants import (
     TEXT_WEIGHT,
     TYPE_DIRS,
 )
-from .workspace import _atomic_write, schema_path
+from .workspace import _atomic_write, archive_lock, schema_path
+from .records import is_expired
 from .validation import validate_records
 from .indexing import ensure_db, read_meta, warn_index_state
 from .search import _eval_path, _eval_scores, _run_eval, search
@@ -93,7 +94,7 @@ def conflicts(root: Path, threshold: float) -> int:
     con = ensure_db(root)
     try:
         rows = con.execute(
-            """SELECT e.id, e.title, e.summary, e.body, e.status, e.path,
+            """SELECT e.id, e.title, e.summary, e.body, e.status, e.expires_at, e.path,
                       c.name AS coll, c.root_path
                FROM entries e JOIN collections c ON c.id=e.collection_id
                ORDER BY c.name, e.title"""
@@ -112,11 +113,13 @@ def conflicts(root: Path, threshold: float) -> int:
 
     records = [dict(r) for r in rows]
 
-    stale_summary, declared_stale = [], []
+    stale_summary, declared_stale, expired_current = [], [], []
     for r in records:
         summary = str(r["summary"]).lower()
         body = str(r["body"]).lower()
         status = str(r["status"])
+        if status not in RETIRED_STATUSES and is_expired(r["expires_at"]):
+            expired_current.append(r)
 
         m = CORRECTION_RE.search(str(r["body"]))
         body_corrects = bool(m)
@@ -181,6 +184,7 @@ def conflicts(root: Path, threshold: float) -> int:
     print(f"checked {len(records)} record(s)")
     print(f"  summaries hiding a correction : {len(stale_summary)}")
     print(f"  declared stale, status current: {len(declared_stale)}")
+    print(f"  expired, status current       : {len(expired_current)}")
     print(f"  near-duplicate pairs          : {len(pairs)}")
     if already_resolved:
         print(f"  ({already_resolved} more overlap but are already linked, so not reported)")
@@ -220,6 +224,18 @@ def conflicts(root: Path, threshold: float) -> int:
         print("  if it should retire, set `status: superseded` and add a")
         print("  `supersedes` relation on whatever replaced it.")
 
+    if expired_current:
+        print()
+        print("=" * 68)
+        print("EXPIRED BUT STILL MARKED CURRENT")
+        print("=" * 68)
+        print("The record's `expires_at` timestamp has passed, so default")
+        print("search and list now exclude it. Review and retire or extend it.")
+        print()
+        for r in expired_current:
+            print(f"  {r['coll']}/{r['title'][:56]}")
+            print(f"     id: {r['id']}   status: {r['status']}   expires_at: {r['expires_at']}")
+
     if pairs:
         print()
         print("=" * 68)
@@ -237,7 +253,7 @@ def conflicts(root: Path, threshold: float) -> int:
         if len(pairs) > 20:
             print(f"  ... and {len(pairs) - 20} more")
 
-    total = len(stale_summary) + len(declared_stale) + len(pairs)
+    total = len(stale_summary) + len(declared_stale) + len(expired_current) + len(pairs)
     if not total:
         print()
         print("No contradictions found.")
@@ -605,30 +621,31 @@ def record_daily_metrics(root: Path) -> None:
     single daily sample while keeping same-day activity current.
     """
     try:
-        path = _metrics_path(root)
-        today = datetime.now().astimezone().strftime("%Y-%m-%d")
-        invalid_rows: list[str] = []
-        snapshots: list[dict] = []
-        if path.exists():
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                try:
-                    existing = json.loads(line, parse_constant=_reject_json_constant)
-                except ValueError:
-                    invalid_rows.append(line)
-                    continue
-                if not _is_metrics_snapshot(existing):
-                    invalid_rows.append(line)
-                    continue
-                captured = existing.get("captured_at")
-                if not isinstance(captured, str) or captured[:10] != today:
-                    snapshots.append(existing)
-        m = collect_metrics(root, full=False)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        snapshots.append(m)
-        snapshots, _ = _canonical_metrics_history(snapshots)
-        rows = invalid_rows + [json.dumps(
-            snapshot, ensure_ascii=False, allow_nan=False) for snapshot in snapshots]
-        _atomic_write(path, ("\n".join(rows) + "\n").encode("utf-8"))
+        with archive_lock(root, "metrics"):
+            path = _metrics_path(root)
+            today = datetime.now().astimezone().strftime("%Y-%m-%d")
+            invalid_rows: list[str] = []
+            snapshots: list[dict] = []
+            if path.exists():
+                for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        existing = json.loads(line, parse_constant=_reject_json_constant)
+                    except ValueError:
+                        invalid_rows.append(line)
+                        continue
+                    if not _is_metrics_snapshot(existing):
+                        invalid_rows.append(line)
+                        continue
+                    captured = existing.get("captured_at")
+                    if not isinstance(captured, str) or captured[:10] != today:
+                        snapshots.append(existing)
+            m = collect_metrics(root, full=False)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            snapshots.append(m)
+            snapshots, _ = _canonical_metrics_history(snapshots)
+            rows = invalid_rows + [json.dumps(
+                snapshot, ensure_ascii=False, allow_nan=False) for snapshot in snapshots]
+            _atomic_write(path, ("\n".join(rows) + "\n").encode("utf-8"))
     except Exception:
         # Metrics must never break the command the user actually asked for,
         # but silence here once hid a real platform failure for an entire

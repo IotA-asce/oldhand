@@ -613,6 +613,52 @@ class CoreCliTests(E2ETestCase):
         meta = yaml.safe_load(source.read_text(encoding="utf-8").split("---\n")[1])
         self.assertEqual(meta["status"], "superseded")
 
+    def test_new_expires_at_and_search_expand_cli(self):
+        bad = self.oldhand(
+            "new", "--id", "bad_exp", "--title", "Bad expiry",
+            "--type", "lesson", "--importance", "normal",
+            "--expires-at", "invalid-date",
+        )
+        self.assertEqual(bad.returncode, 2)
+
+        exp_rec = self.oldhand(
+            "new", "--id", "temp_note", "--title", "Temporary cache pin",
+            "--type", "lesson", "--importance", "normal", "--topics", "cache",
+            "--expires-at", "2020-01-01",
+            "--summary", "Temporary workaround for cache invalidation.",
+            "--knowledge", "Temporary cache workaround details.",
+        )
+        self.assertEqual(exp_rec.returncode, 0, exp_rec.stderr)
+
+        cause = self.oldhand(
+            "new", "--id", "cache_cause", "--title", "Shared cache key collision",
+            "--type", "constraint", "--importance", "high", "--topics", "cache",
+            "--summary", "Shared Redis prefix collides across tenants.",
+            "--knowledge", "Always prefix tenant IDs in Redis keys.",
+        )
+        self.assertEqual(cause.returncode, 0, cause.stderr)
+
+        symptom = self.oldhand(
+            "new", "--id", "cache_symptom", "--title", "Stale profile bleed",
+            "--type", "incident", "--importance", "high", "--topics", "cache",
+            "--summary", "Users observed another profile during login.",
+            "--knowledge", "Profile cache leaked across concurrent logins.",
+        )
+        self.assertEqual(symptom.returncode, 0, symptom.stderr)
+        self.assertEqual(self.oldhand("rebuild").returncode, 0)
+        self.assertEqual(self.oldhand("relate", "cache_symptom", "caused_by", "cache_cause").returncode, 0)
+
+        # Default search excludes expired temp_note
+        res = self.oldhand("search", "cache invalidation", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("temp_note", [r["id"] for r in json.loads(res.stdout)["results"]])
+
+        # --expand surfaces cache_cause from cache_symptom
+        exp = self.oldhand("search", "profile bleed", "--expand", "--json")
+        self.assertEqual(exp.returncode, 0, exp.stderr)
+        exp_ids = [r["id"] for r in json.loads(exp.stdout)["results"]]
+        self.assertEqual(exp_ids, ["cache_symptom", "cache_cause"])
+
 
 @unittest.skipUnless(os.name == "nt", "Native Windows command launcher integration")
 class WindowsLauncherTests(E2ETestCase):

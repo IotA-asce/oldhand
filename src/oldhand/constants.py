@@ -86,6 +86,28 @@ TYPE_DIRS = {
 TEXT_WEIGHT = 60.0
 
 
+BM25_SATURATION_K = 4.0
+
+
+GRAPH_EXPAND_DECAY = 0.65
+
+
+TOKENIZER_SIGNATURE = "porter-unicode61"
+
+
+QUERY_STOPWORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "what", "when",
+    "why", "how", "who", "where", "which", "did", "does", "do", "are",
+    "was", "were", "is", "be", "been", "being", "can", "could", "may",
+    "might", "must", "shall", "should", "will", "would", "not", "no",
+    "nor", "in", "on", "of", "to", "by", "at", "as", "or", "if", "it",
+    "its", "an", "into", "about", "after", "before", "between", "without",
+    "has", "have", "had", "cannot", "cant", "dont", "doesnt", "didnt",
+    "than", "then", "there", "their", "they", "them", "these", "those",
+    "our", "your", "you", "we", "he", "she", "his", "her",
+})
+
+
 TOPIC_BOOST_PER_HIT = 6
 
 
