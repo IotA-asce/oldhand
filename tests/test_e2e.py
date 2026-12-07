@@ -659,6 +659,49 @@ class CoreCliTests(E2ETestCase):
         exp_ids = [r["id"] for r in json.loads(exp.stdout)["results"]]
         self.assertEqual(exp_ids, ["cache_symptom", "cache_cause"])
 
+    def test_anchors_context_git_diff_and_show_section_cli(self):
+        src = self.archive / "src" / "payments.py"
+        src.parent.mkdir(parents=True)
+        src.write_text("def charge(): pass\n", encoding="utf-8")
+
+        created = self.oldhand(
+            "new", "--id", "pay_rule", "--title", "Idempotent payment keys",
+            "--type", "constraint", "--importance", "high", "--topics", "payments",
+            "--anchors", "src/payments.py",
+            "--summary", "Always require idempotency keys for payment charges.",
+            "--knowledge", "### Key Format\n\nUse UUIDv4 keys per charge attempt.",
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        self.assertEqual(self.oldhand("rebuild").returncode, 0)
+
+        # Anchor add/remove
+        add_res = self.oldhand("anchor", "pay_rule", "--add", "src/webhooks.py")
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+        rem_res = self.oldhand("anchor", "pay_rule", "--remove", "src/webhooks.py")
+        self.assertEqual(rem_res.returncode, 0, rem_res.stderr)
+
+        # Show --section --json
+        sec = self.oldhand("show", "pay_rule", "--section", "Key Format", "--json")
+        self.assertEqual(sec.returncode, 0, sec.stderr)
+        sec_payload = json.loads(sec.stdout)
+        self.assertTrue(sec_payload["partial"])
+        self.assertEqual(sec_payload["anchors"], ["src/payments.py"])
+        self.assertIn("UUIDv4", sec_payload["matches"][0]["content"])
+
+        # Context --git-diff inside git repo
+        git_env = {
+            **self.env,
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=self.archive, env=git_env, check=True)
+        ctx = self.oldhand("context", "--git-diff", "--json")
+        self.assertEqual(ctx.returncode, 0, ctx.stderr)
+        ctx_payload = json.loads(ctx.stdout)
+        self.assertIn("src/payments.py", ctx_payload["files"])
+        self.assertEqual(ctx_payload["results"][0]["id"], "pay_rule")
+        self.assertIn("anchor", ctx_payload["results"][0]["match_reasons"])
+
 
 @unittest.skipUnless(os.name == "nt", "Native Windows command launcher integration")
 class WindowsLauncherTests(E2ETestCase):

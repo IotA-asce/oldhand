@@ -82,6 +82,12 @@ CREATE TABLE IF NOT EXISTS relations (
     PRIMARY KEY(source_entry_id, target_entry_id, relation_type)
 );
 
+CREATE TABLE IF NOT EXISTS entry_anchors (
+    entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    anchor_path TEXT NOT NULL,
+    PRIMARY KEY(entry_id, anchor_path)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS entry_fts USING fts5(
     entry_id UNINDEXED,
     title,

@@ -54,6 +54,7 @@ from .workspace import workspace_root
 from .indexing import rebuild
 from .search import (
     backlinks,
+    context_for_files,
     doctor,
     evaluate,
     explore_context,
@@ -77,6 +78,7 @@ from .authoring import init_archive
 from .harness import (
     classify_record,
     compact_records,
+    curate_anchor,
     curate_topic,
     distill_run,
     new_record,
@@ -146,7 +148,11 @@ from .workspace import (  # noqa: F401,E402
     workspace_root,
 )
 from .records import (  # noqa: F401,E402
+    check_anchor_drift,
+    extract_sections,
     is_expired,
+    list_body_sections,
+    normalize_anchors,
     normalize_relations,
     parse_expires_at,
     parse_record,
@@ -181,6 +187,7 @@ from .search import (  # noqa: F401,E402
     _eval_scores,
     _run_eval,
     backlinks,
+    context_for_files,
     doctor,
     evaluate,
     explore_context,
@@ -232,6 +239,7 @@ from .harness import (  # noqa: F401,E402
     _setup_target,
     classify_record,
     compact_records,
+    curate_anchor,
     curate_topic,
     distill_run,
     existing_ids,
@@ -357,8 +365,21 @@ def main() -> int:
 
     p_show = sub.add_parser("show")
     p_show.add_argument("id")
+    p_show.add_argument("--section", help="return only the matching ##/###/#### section")
     p_show.add_argument("--json", dest="json_output", action="store_true",
                         help="emit one machine-readable JSON document")
+
+    p_context_files = sub.add_parser(
+        "context", help="proactively retrieve records relevant to specified or changed files")
+    p_context_files.add_argument("--files", nargs="+", help="one or more file paths")
+    p_context_files.add_argument("--git-diff", action="store_true",
+                                 help="include modified/untracked files from git status")
+    p_context_files.add_argument("--limit", type=positive_int, default=5)
+    p_context_files.add_argument("--collection", help="restrict to one collection by name")
+    p_context_files.add_argument("--expand", action="store_true",
+                                 help="include 1-hop active caused_by/depends_on neighbors")
+    p_context_files.add_argument("--json", dest="json_output", action="store_true",
+                                 help="emit one machine-readable JSON document")
 
     p_backlinks = sub.add_parser("backlinks", help="show incoming and outgoing relations")
     p_backlinks.add_argument("id")
@@ -404,6 +425,7 @@ def main() -> int:
     p_new.add_argument("--knowledge")
     p_new.add_argument("--verification")
     p_new.add_argument("--expires-at", help="optional ISO-8601 expiry date or offset-aware datetime")
+    p_new.add_argument("--anchors", help="comma-separated relative code-anchor file paths")
     p_new.add_argument("--collection", help="target collection name (default: workspace root)")
     p_new.add_argument("--json", dest="json_output", action="store_true",
                        help="emit one machine-readable JSON document")
@@ -438,6 +460,12 @@ def main() -> int:
     topic_action = p_topic.add_mutually_exclusive_group(required=True)
     topic_action.add_argument("--add")
     topic_action.add_argument("--remove")
+
+    p_anchor = sub.add_parser("anchor", help="add or remove a record code anchor")
+    p_anchor.add_argument("id")
+    anchor_action = p_anchor.add_mutually_exclusive_group(required=True)
+    anchor_action.add_argument("--add")
+    anchor_action.add_argument("--remove")
 
     p_classify = sub.add_parser("classify", help="update record classification metadata")
     p_classify.add_argument("id")
@@ -592,7 +620,12 @@ def _dispatch(args, root: Path) -> int:
                       json_output=args.json_output, status=args.status,
                       importance=args.importance, expand=args.expand)
     if args.command == "show":
-        return show(root, args.id, json_output=args.json_output)
+        return show(root, args.id, json_output=args.json_output, section=args.section)
+    if args.command == "context":
+        return context_for_files(
+            root, files=args.files, git_diff=args.git_diff, limit=args.limit,
+            collection=args.collection, expand=args.expand, json_output=args.json_output,
+        )
     if args.command == "backlinks":
         return backlinks(root, args.id, args.json_output)
     if args.command == "list":
@@ -634,6 +667,8 @@ def _dispatch(args, root: Path) -> int:
         return rename_record_id(root, args.old_id, args.new_id)
     if args.command == "topic":
         return curate_topic(root, args.id, args.add, args.remove)
+    if args.command == "anchor":
+        return curate_anchor(root, args.id, args.add, args.remove)
     if args.command == "classify":
         return classify_record(root, args.id, importance=args.importance,
                                scope=args.scope, risk=args.risk,

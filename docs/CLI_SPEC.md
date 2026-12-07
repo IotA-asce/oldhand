@@ -225,11 +225,25 @@ token estimate, and complete summary. A miss is also a successful JSON
 document and includes the number of records searched plus suggested topics.
 Diagnostics still go to stderr, so stdout remains directly parseable.
 
-`show <id>` prints the canonical Markdown record. With `--json`, it instead
-emits one structured object containing every indexed frontmatter field,
-topics, outgoing relations, collection, path, token estimate, summary, and
-body. The JSON mode is read-only and records the same retrieval event as the
-Markdown mode.
+`show <id>` prints the canonical Markdown record. Pass `--section HEADING`
+(or an ancestry path such as `"Knowledge > Retries"`) to read only a matching
+`##`/`###`/`####` excerpt while clearly marking partial scope and omitting
+other sections. With `--json`, `show` emits one structured object containing
+every indexed frontmatter field, topics, anchors, outgoing relations,
+collection, path, token estimate, summary, and body (or `matches` and
+`available_sections` when `--section` is given). Both text and JSON modes
+record the same `"show"` retrieval event.
+
+`oldhand context` proactively retrieves active records relevant to edited or
+specified files (`--files PATH...` and/or `--git-diff`), combining structured
+`anchors:` matches, path/filename mentions, and path-token FTS5 hits, with
+optional `--expand`, `--collection`, `--limit`, and `--json`. It does not
+write to `.oldhand/retrieval.jsonl`.
+
+`oldhand anchor ID --add PATH` and `--remove PATH` curate relative POSIX code
+anchors on a record in one validated atomic write (`new --anchors` sets them
+at creation). `doctor` and `conflicts` flag missing anchors and files with git
+commits newer than the record's `updated_at`.
 
 `backlinks <id>` inspects the record graph from both directions. It reports
 each incoming and outgoing relation with the other record's title and status;

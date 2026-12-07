@@ -10,6 +10,17 @@ released versions.
 
 ### Added
 
+- Structured relative code anchors (`anchors:` frontmatter, `new --anchors`,
+  `oldhand anchor --add/--remove`) with missing-file and git-commit drift
+  checks in `doctor` and `conflicts`.
+- Proactive file-context retrieval (`oldhand context --files ...` /
+  `--git-diff`) combining anchor matches, path/filename mentions, and
+  path-token lexical search with optional `--expand`.
+- Targeted section reads (`oldhand show <id> --section <heading>`) with
+  ancestry disambiguation (`Parent > Child`), partial-scope notices, and
+  Obsidian footer exclusion.
+- Advisory cross-record polarity contradiction hints in `oldhand conflicts`,
+  powered by an inverted token posting index.
 - Cross-platform re-entrant advisory file locking (`archive_lock`) protecting
   archive mutations, index rebuild/sync, experience trace updates, and daily
   metrics snapshots.

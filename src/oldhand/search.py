@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 import hashlib
 import json
 import re
+import subprocess
 import sys
 
 from .constants import (
@@ -30,9 +31,9 @@ from .constants import (
     TOPIC_BOOST_CAP,
     TOPIC_BOOST_PER_HIT,
 )
-from .records import is_expired
+from .records import check_anchor_drift, extract_sections, is_expired
 from .workspace import display_path
-from .indexing import ensure_db, log_retrieval, warn_index_state
+from .indexing import ensure_db, log_retrieval, token_estimate, warn_index_state
 
 
 def fts_query(text: str) -> tuple[str, set[str]]:
@@ -90,6 +91,61 @@ def _record_graph_context(con: Any, record_id: str) -> tuple[list[dict[str, str]
         })
 
     return list(contradictions_by_id.values()), related_context
+
+
+def _expand_active_neighbors(
+    con: Any,
+    seeds: list[tuple[float, bool, Any]],
+    seen_ids: set[str],
+    status_clause: str,
+    collection_clause: str,
+    type_clause: str,
+    importance_clause: str,
+    topic_clause: str,
+    filter_tail: tuple[Any, ...],
+    exclude_expired: bool,
+) -> list[tuple[float, bool, Any, dict[str, str]]]:
+    """Return 1-hop active caused_by/depends_on neighbors scaled by GRAPH_EXPAND_DECAY."""
+    neighbor_best: dict[str, tuple[float, bool, Any, dict[str, str]]] = {}
+    for parent_score, _hard, parent_row in seeds:
+        pid = str(parent_row["id"])
+        out_neighbors = con.execute(
+            f"""SELECT e.*, c.name AS collection_name, r.relation_type AS via_rel
+                FROM relations r
+                JOIN entries e ON e.id = r.target_entry_id
+                JOIN collections c ON c.id = e.collection_id
+                WHERE r.source_entry_id = ?
+                  AND r.relation_type IN ('caused_by', 'depends_on')
+                  {status_clause} {collection_clause} {type_clause}
+                  {importance_clause} {topic_clause}""",
+            (pid, *filter_tail),
+        ).fetchall()
+        in_neighbors = con.execute(
+            f"""SELECT e.*, c.name AS collection_name, 'caused_by_reverse' AS via_rel
+                FROM relations r
+                JOIN entries e ON e.id = r.source_entry_id
+                JOIN collections c ON c.id = e.collection_id
+                WHERE r.target_entry_id = ?
+                  AND r.relation_type = 'caused_by'
+                  {status_clause} {collection_clause} {type_clause}
+                  {importance_clause} {topic_clause}""",
+            (pid, *filter_tail),
+        ).fetchall()
+        for n_row in [*out_neighbors, *in_neighbors]:
+            nid = str(n_row["id"])
+            if nid in seen_ids:
+                continue
+            if exclude_expired and is_expired(n_row["expires_at"]):
+                continue
+            n_score = parent_score * GRAPH_EXPAND_DECAY
+            n_hard = (
+                n_row["importance"] == "critical"
+                or (n_row["risk"] == "critical" and n_row["durability"] == "invariant")
+            )
+            via = {"relation": str(n_row["via_rel"]), "from_id": pid}
+            if nid not in neighbor_best or n_score > neighbor_best[nid][0]:
+                neighbor_best[nid] = (n_score, n_hard, n_row, via)
+    return list(neighbor_best.values())
 
 
 def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
@@ -291,47 +347,14 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
         ]
         if expand and ranked:
             seen_ids = {str(r["id"]) for _, _, r in ranked}
-            neighbor_best: dict[str, tuple[float, bool, Any, dict[str, str]]] = {}
-            filter_tail = tuple(params[1:])
-            for parent_score, _hard, parent_row in ranked[:limit]:
-                pid = str(parent_row["id"])
-                out_neighbors = con.execute(
-                    f"""SELECT e.*, c.name AS collection_name, r.relation_type AS via_rel
-                        FROM relations r
-                        JOIN entries e ON e.id = r.target_entry_id
-                        JOIN collections c ON c.id = e.collection_id
-                        WHERE r.source_entry_id = ?
-                          AND r.relation_type IN ('caused_by', 'depends_on')
-                          {status_clause} {collection_clause} {type_clause}
-                          {importance_clause} {topic_clause}""",
-                    (pid, *filter_tail),
-                ).fetchall()
-                in_neighbors = con.execute(
-                    f"""SELECT e.*, c.name AS collection_name, 'caused_by_reverse' AS via_rel
-                        FROM relations r
-                        JOIN entries e ON e.id = r.source_entry_id
-                        JOIN collections c ON c.id = e.collection_id
-                        WHERE r.target_entry_id = ?
-                          AND r.relation_type = 'caused_by'
-                          {status_clause} {collection_clause} {type_clause}
-                          {importance_clause} {topic_clause}""",
-                    (pid, *filter_tail),
-                ).fetchall()
-                for n_row in [*out_neighbors, *in_neighbors]:
-                    nid = str(n_row["id"])
-                    if nid in seen_ids:
-                        continue
-                    if exclude_expired and is_expired(n_row["expires_at"]):
-                        continue
-                    n_score = parent_score * GRAPH_EXPAND_DECAY
-                    n_hard = (
-                        n_row["importance"] == "critical"
-                        or (n_row["risk"] == "critical" and n_row["durability"] == "invariant")
-                    )
-                    via = {"relation": str(n_row["via_rel"]), "from_id": pid}
-                    if nid not in neighbor_best or n_score > neighbor_best[nid][0]:
-                        neighbor_best[nid] = (n_score, n_hard, n_row, via)
-            expanded_entries.extend(neighbor_best.values())
+            expanded_entries.extend(
+                _expand_active_neighbors(
+                    con, ranked[:limit], seen_ids,
+                    status_clause, collection_clause, type_clause,
+                    importance_clause, topic_clause,
+                    tuple(params[1:]), exclude_expired,
+                )
+            )
             expanded_entries.sort(key=lambda x: (-x[0], x[2]["title"].lower()))
 
         final_ranked = expanded_entries[:limit]
@@ -464,7 +487,291 @@ def explore_context(root: Path, query: str, workers: int,
     return 0
 
 
-def show(root: Path, rid: str, json_output: bool = False) -> int:
+_GENERIC_BASENAMES = frozenset({
+    "index.py", "main.py", "utils.py", "__init__.py", "readme.md",
+    "index.ts", "index.js", "main.ts", "main.js", "config.py", "config.json",
+})
+
+_GENERIC_PATH_TOKENS = frozenset({
+    "src", "lib", "app", "tests", "test", "docs", "utils", "index", "main",
+    "init", "config", "py", "ts", "js", "tsx", "jsx", "md", "json", "yaml",
+    "yml", "txt", "toml", "sql", "sh",
+})
+
+
+def _normalize_context_path(root: Path, raw: str) -> str:
+    candidate = raw.strip().replace("\\", "/")
+    while "//" in candidate:
+        candidate = candidate.replace("//", "/")
+    if candidate.startswith("./"):
+        candidate = candidate[2:]
+    p = Path(candidate)
+    if p.is_absolute():
+        try:
+            candidate = p.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            candidate = p.name
+    return candidate.strip("/")
+
+
+def _git_changed_files(root: Path) -> list[str]:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain", "-uall"],
+            capture_output=True, text=True, encoding="utf-8", check=False, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+    out: list[str] = []
+    for line in res.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        path_part = line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if path_part.startswith('"') and path_part.endswith('"'):
+            path_part = path_part[1:-1]
+        if not path_part or path_part.endswith("/"):
+            continue
+        if path_part.startswith((".oldhand/", "metrics/")):
+            continue
+        out.append(path_part)
+    return out
+
+
+def context_for_files(root: Path, files: list[str] | None = None,
+                      git_diff: bool = False, limit: int = 5,
+                      collection: str | None = None, expand: bool = False,
+                      json_output: bool = False) -> int:
+    """Proactively retrieve active records relevant to edited or specified files.
+
+    Does not log to `.oldhand/retrieval.jsonl`, which tracks explicit `search`
+    and `show` events for `oldhand usage` and `metrics`.
+    """
+    raw_files = list(files or [])
+    if not raw_files and not git_diff:
+        print("Provide --files and/or --git-diff.", file=sys.stderr)
+        return 2
+    if git_diff:
+        raw_files.extend(_git_changed_files(root))
+
+    target_files: list[str] = []
+    seen_paths: set[str] = set()
+    for item in raw_files:
+        norm = _normalize_context_path(root, item)
+        if norm and norm not in seen_paths:
+            seen_paths.add(norm)
+            target_files.append(norm)
+
+    if not target_files:
+        if json_output:
+            print(json.dumps({
+                "files": [], "collection": collection, "count": 0, "results": [],
+            }, ensure_ascii=False, indent=2))
+        else:
+            print("No changed or specified files to match.")
+        return 0
+
+    con = ensure_db(root)
+    try:
+        warn_index_state(root, con)
+        status_clause = "AND e.status NOT IN ('superseded','deprecated')"
+        collection_clause = "AND c.name = ?" if collection else ""
+        filter_params: tuple[Any, ...] = (collection,) if collection else ()
+
+        active_rows = con.execute(
+            f"""SELECT e.*, c.name AS collection_name
+                FROM entries e
+                JOIN collections c ON c.id = e.collection_id
+                WHERE 1=1 {status_clause} {collection_clause}""",
+            filter_params,
+        ).fetchall()
+        active_by_id = {
+            str(row["id"]): row for row in active_rows
+            if not is_expired(row["expires_at"])
+        }
+        if not active_by_id:
+            if json_output:
+                print(json.dumps({
+                    "files": target_files, "collection": collection, "count": 0, "results": [],
+                }, ensure_ascii=False, indent=2))
+            else:
+                print("No active matching context records.")
+            return 0
+
+        anchors_by_id: dict[str, list[str]] = {}
+        for row in con.execute("SELECT entry_id, anchor_path FROM entry_anchors").fetchall():
+            eid = str(row["entry_id"])
+            if eid in active_by_id:
+                anchors_by_id.setdefault(eid, []).append(str(row["anchor_path"]))
+
+        lexical_scores: dict[str, float] = {}
+        path_tokens: list[str] = []
+        seen_tok: set[str] = set()
+        for fpath in target_files:
+            for part in re.findall(r"[A-Za-z0-9]+", fpath.lower()):
+                if len(part) > 2 and part not in _GENERIC_PATH_TOKENS and part not in QUERY_STOPWORDS:
+                    if part not in seen_tok:
+                        seen_tok.add(part)
+                        path_tokens.append(part)
+        if path_tokens:
+            fq = " OR ".join(f'"{t}"' for t in path_tokens)
+            fts_rows = con.execute(
+                f"""SELECT e.id, bm25(entry_fts, 0.0, 8.0, 6.0, 1.0, 3.0) AS bm
+                    FROM entry_fts f
+                    JOIN entries e ON e.id = f.entry_id
+                    JOIN collections c ON c.id = e.collection_id
+                    WHERE entry_fts MATCH ? {status_clause} {collection_clause}
+                    ORDER BY bm25(entry_fts, 0.0, 8.0, 6.0, 1.0, 3.0) LIMIT ?""",
+                (fq, *filter_params, RELEVANCE_POOL),
+            ).fetchall()
+            for frow in fts_rows:
+                eid = str(frow["id"])
+                if eid not in active_by_id:
+                    continue
+                strength = max(0.0, -float(frow["bm"]))
+                lscore = (
+                    TEXT_WEIGHT * (strength / (strength + BM25_SATURATION_K))
+                    if strength > 0 else 0.0
+                )
+                if eid not in lexical_scores or lscore > lexical_scores[eid]:
+                    lexical_scores[eid] = lscore
+
+        scored: list[tuple[float, bool, Any, list[str], dict[str, str] | None]] = []
+        for eid, row in active_by_id.items():
+            reasons: list[str] = []
+            anchor_hits = 0
+            rec_anchors = anchors_by_id.get(eid, [])
+            for tf in target_files:
+                tf_low = tf.lower()
+                if any(
+                    a.lower() == tf_low
+                    or a.lower().endswith("/" + tf_low)
+                    or tf_low.endswith("/" + a.lower())
+                    for a in rec_anchors
+                ):
+                    anchor_hits += 1
+            anchor_bonus = min(75.0, anchor_hits * 50.0)
+            if anchor_hits:
+                reasons.append("anchor")
+
+            haystack = f"{row['summary']}\n{row['body']}".lower()
+            mention_hit = False
+            for tf in target_files:
+                tf_low = tf.lower()
+                base = PurePosixPath(tf_low).name
+                if tf_low in haystack or (
+                    len(base) >= 5 and base not in _GENERIC_BASENAMES and base in haystack
+                ):
+                    mention_hit = True
+                    break
+            mention_bonus = 25.0 if mention_hit else 0.0
+            if mention_hit:
+                reasons.append("mention")
+
+            lex_bonus = lexical_scores.get(eid, 0.0)
+            if lex_bonus > 0:
+                reasons.append("lexical")
+
+            if not reasons:
+                continue
+
+            total_score = (
+                anchor_bonus + mention_bonus + lex_bonus
+                + IMPORTANCE_BOOST[row["importance"]]
+                + RISK_BOOST[row["risk"]]
+                + DURABILITY_BOOST[row["durability"]]
+                + STATUS_BOOST[row["status"]]
+                + EVIDENCE_BOOST[row["evidence"]]
+            )
+            hard = (
+                row["importance"] == "critical"
+                or (row["risk"] == "critical" and row["durability"] == "invariant")
+            )
+            scored.append((total_score, hard, row, reasons, None))
+
+        scored.sort(key=lambda x: (-x[0], x[2]["title"].lower()))
+        if expand and scored:
+            seen_ids = {str(item[2]["id"]) for item in scored}
+            seed_items = [(item[0], item[1], item[2]) for item in scored[:limit]]
+            for n_score, n_hard, n_row, via in _expand_active_neighbors(
+                con, seed_items, seen_ids,
+                status_clause, collection_clause, "", "", "",
+                filter_params, True,
+            ):
+                scored.append((n_score, n_hard, n_row, ["graph"], via))
+            scored.sort(key=lambda x: (-x[0], x[2]["title"].lower()))
+
+        final = scored[:limit]
+        multi = con.execute("SELECT COUNT(*) c FROM collections").fetchone()["c"] > 1
+
+        if json_output:
+            results = []
+            for score, hard, r, reasons, via_graph in final:
+                topics = [row["display_name"] for row in con.execute(
+                    """SELECT t.display_name FROM topics t
+                       JOIN entry_topics et ON et.topic_id=t.id
+                       WHERE et.entry_id=? ORDER BY t.display_name COLLATE NOCASE""",
+                    (r["id"],),
+                ).fetchall()]
+                contradictions, related_context = _record_graph_context(con, str(r["id"]))
+                location = f"{r['collection_name']}/{r['path']}" if multi else r["path"]
+                item = {
+                    "id": r["id"], "title": r["title"], "type": r["entry_type"],
+                    "status": r["status"], "importance": r["importance"],
+                    "scope": r["scope"], "risk": r["risk"],
+                    "durability": r["durability"], "evidence": r["evidence"],
+                    "anchors": anchors_by_id.get(str(r["id"]), []),
+                    "match_reasons": reasons,
+                    "topics": topics, "collection": r["collection_name"],
+                    "path": location, "token_estimate": r["token_estimate"],
+                    "score": round(score, 2), "critical": hard,
+                    "contradictions": contradictions,
+                    "related_context": related_context,
+                    "summary": " ".join(str(r["summary"]).split()),
+                }
+                if via_graph is not None:
+                    item["via_graph"] = via_graph
+                results.append(item)
+            print(json.dumps({
+                "files": target_files, "collection": collection,
+                "count": len(results), "results": results,
+            }, ensure_ascii=False, indent=2))
+        else:
+            if not final:
+                print(f"No matching context records for {', '.join(target_files)}.")
+            for i, (score, hard, r, reasons, via_graph) in enumerate(final, 1):
+                marker = " !" if hard else ""
+                via_tag = (
+                    f" [via {via_graph['relation']} {via_graph['from_id']}]"
+                    if via_graph is not None else ""
+                )
+                print(
+                    f"{i}. [{r['importance'].upper()} | {r['status']} | {','.join(reasons)}]"
+                    f"{marker} {r['title']}{via_tag}"
+                )
+                print(f"   id: {r['id']}")
+                location = f"{r['collection_name']}/{r['path']}" if multi else r["path"]
+                print(f"   path: {location}")
+                contradictions, related_context = _record_graph_context(con, str(r["id"]))
+                for c_item in contradictions:
+                    print(f"   WARNING: contradicts {c_item['id']} ({c_item['title']})")
+                for rc in related_context[:3]:
+                    print(f"   related: {rc['relation']} {rc['id']} ({rc['title']})")
+                summary = " ".join(str(r["summary"]).split())
+                if len(summary) > 360:
+                    summary = summary[:357] + "..."
+                print(f"   {summary}")
+                print()
+        return 0
+    finally:
+        con.close()
+
+
+def show(root: Path, rid: str, json_output: bool = False,
+         section: str | None = None) -> int:
     con = ensure_db(root)
     try:
         warn_index_state(root, con)
@@ -476,6 +783,58 @@ def show(root: Path, rid: str, json_output: bool = False) -> int:
         if not row:
             print(f"Unknown record id: {rid}", file=sys.stderr)
             return 1
+        if section is not None:
+            matches, available = extract_sections(str(row["body"]), section)
+            if not matches:
+                avail_text = ", ".join(available) if available else "none"
+                print(
+                    f"No section matching '{section}' in '{rid}'. "
+                    f"Available sections: {avail_text}",
+                    file=sys.stderr,
+                )
+                return 1
+            excerpt_tokens = token_estimate("\n\n".join(m["content"] for m in matches))
+            if json_output:
+                topics = [item["display_name"] for item in con.execute(
+                    """SELECT t.display_name FROM topics t
+                       JOIN entry_topics et ON et.topic_id=t.id
+                       WHERE et.entry_id=? ORDER BY t.display_name COLLATE NOCASE""",
+                    (rid,),
+                ).fetchall()]
+                anchors = [item["anchor_path"] for item in con.execute(
+                    "SELECT anchor_path FROM entry_anchors WHERE entry_id=? ORDER BY anchor_path",
+                    (rid,),
+                ).fetchall()]
+                payload = {
+                    "schema_version": row["schema_version"], "id": row["id"],
+                    "title": row["title"], "type": row["entry_type"],
+                    "status": row["status"], "importance": row["importance"],
+                    "scope": row["scope"], "risk": row["risk"],
+                    "durability": row["durability"], "evidence": row["evidence"],
+                    "topics": topics, "anchors": anchors,
+                    "collection": row["collection_name"], "path": row["path"],
+                    "partial": True, "section_query": section,
+                    "omitted_other_sections": True,
+                    "summary": row["summary"],
+                    "available_sections": available,
+                    "matches": matches,
+                    "token_estimate": excerpt_tokens,
+                    "full_token_estimate": row["token_estimate"],
+                }
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"# {row['title']} ({row['id']})")
+                print(
+                    f"[PARTIAL EXCERPT: section '{section}'; other sections omitted — "
+                    f"run `oldhand show {row['id']}` for full record]"
+                )
+                print(f"Summary: {' '.join(str(row['summary']).split())}")
+                for item in matches:
+                    print()
+                    print(f"Ancestry: {item['path']}")
+                    print(item["content"])
+            log_retrieval(root, "show", rid, [rid])
+            return 0
         if json_output:
             topics = [item["display_name"] for item in con.execute(
                 """SELECT t.display_name FROM topics t
@@ -492,13 +851,17 @@ def show(root: Path, rid: str, json_output: bool = False) -> int:
                 relations.setdefault(str(item["relation_type"]), []).append(
                     str(item["target_entry_id"])
                 )
+            anchors = [item["anchor_path"] for item in con.execute(
+                "SELECT anchor_path FROM entry_anchors WHERE entry_id=? ORDER BY anchor_path",
+                (rid,),
+            ).fetchall()]
             payload = {
                 "schema_version": row["schema_version"], "id": row["id"],
                 "title": row["title"], "type": row["entry_type"],
                 "status": row["status"], "importance": row["importance"],
                 "scope": row["scope"], "risk": row["risk"],
                 "durability": row["durability"], "evidence": row["evidence"],
-                "topics": topics, "created_at": row["created_at"],
+                "topics": topics, "anchors": anchors, "created_at": row["created_at"],
                 "updated_at": row["updated_at"], "expires_at": row["expires_at"],
                 "relations": relations, "collection": row["collection_name"],
                 "path": row["path"], "token_estimate": row["token_estimate"],
@@ -1035,11 +1398,17 @@ def doctor(root: Path, limit: int | None) -> int:
     con = ensure_db(root)
     try:
         rows = con.execute(
-            """SELECT e.id, e.title, e.summary, e.token_estimate, e.expires_at, c.name AS coll
+            """SELECT e.id, e.title, e.summary, e.token_estimate, e.expires_at,
+                      e.updated_at, c.name AS coll, c.root_path
                FROM entries e JOIN collections c ON c.id=e.collection_id
                WHERE e.status NOT IN ('superseded','deprecated')
                ORDER BY c.name, e.title"""
         ).fetchall()
+        anchors_by_id: dict[str, list[str]] = {}
+        for item in con.execute(
+            "SELECT entry_id, anchor_path FROM entry_anchors ORDER BY anchor_path"
+        ).fetchall():
+            anchors_by_id.setdefault(str(item["entry_id"]), []).append(str(item["anchor_path"]))
     finally:
         con.close()
 
@@ -1056,10 +1425,19 @@ def doctor(root: Path, limit: int | None) -> int:
     echo = []
     huge = []
     expired_active = []
+    drifted_anchors = []
+    git_cache: dict[tuple[Path, str], str | None] = {}
 
     for r in records:
         summary = " ".join(str(r["summary"]).split())
         title = str(r["title"])
+        rec_anchors = anchors_by_id.get(str(r["id"]), [])
+        if rec_anchors:
+            drift = check_anchor_drift(
+                Path(r["root_path"]), rec_anchors, str(r["updated_at"]), git_cache=git_cache,
+            )
+            if drift:
+                drifted_anchors.append((r, drift))
 
         if is_expired(r["expires_at"]):
             expired_active.append(r)
@@ -1100,6 +1478,7 @@ def doctor(root: Path, limit: int | None) -> int:
     print(f"summaries that only restate the title: {len(echo)}")
     print(f"records over 2500 tokens: {len(huge)}")
     print(f"expired active records: {len(expired_active)}")
+    print(f"drifted/missing anchored records: {len(drifted_anchors)}")
 
     if unfindable:
         print()
@@ -1155,6 +1534,18 @@ def doctor(root: Path, limit: int | None) -> int:
             print(f"  {r['coll']}/{r['title'][:52]}  (expires_at={r['expires_at']})")
         if len(expired_active) > 20:
             print(f"  ... and {len(expired_active) - 20} more")
+
+    if drifted_anchors:
+        print()
+        print("DRIFTED OR MISSING CODE ANCHORS")
+        print("Anchored files changed or disappeared since `updated_at`. Verify the")
+        print("record still holds and refresh or update its `anchors` / `updated_at`.")
+        print()
+        for r, drift in drifted_anchors[:20]:
+            detail = ", ".join(f"{d['path']} ({d['state']})" for d in drift[:4])
+            print(f"  {r['coll']}/{r['title'][:52]}  [{detail}]")
+        if len(drifted_anchors) > 20:
+            print(f"  ... and {len(drifted_anchors) - 20} more")
 
     return 0
 

@@ -178,6 +178,12 @@ def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
             (rid, topic_ids[cache_key]),
         )
 
+    for anchor_path in r.get("anchors", ()):
+        con.execute(
+            "INSERT OR IGNORE INTO entry_anchors(entry_id, anchor_path) VALUES (?,?)",
+            (rid, anchor_path),
+        )
+
     # Identifier expansions go in the column they came from, so a name
     # in a title keeps title weight instead of being demoted to body.
     con.execute(
@@ -521,8 +527,17 @@ def ensure_db(root: Path) -> sqlite3.Connection:
     schema = read_meta(con, "schema")
     built_by = read_meta(con, "oldhand_version") or read_meta(con, "lore_version")
     tokenizer = read_meta(con, "tokenizer")
+    has_anchors_table = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entry_anchors'"
+    ).fetchone() is not None
     current = archive_fingerprint(root)
-    if schema != "1" or built_by != OLDHAND_VERSION or tokenizer != TOKENIZER_SIGNATURE or not stored:
+    if (
+        schema != "1"
+        or built_by != OLDHAND_VERSION
+        or tokenizer != TOKENIZER_SIGNATURE
+        or not has_anchors_table
+        or not stored
+    ):
         con.close()
         if built_by and built_by != OLDHAND_VERSION:
             print(f"note: index was built by oldhand {built_by}; reindexing.",

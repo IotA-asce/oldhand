@@ -28,7 +28,7 @@ from .constants import (
     yaml,
 )
 from .workspace import _atomic_write, archive_lock, collection_name, discover_collections, display_path
-from .records import parse_expires_at, record_files
+from .records import normalize_anchors, parse_expires_at, record_files
 from .validation import validate_records
 from .indexing import rebuild
 
@@ -286,6 +286,46 @@ def curate_topic(root: Path, record_id: str, add: str | None = None,
     if not _publish_record_updates(root, records, {record_id: meta}):
         return 1
     print(f"{action} topic {topic} {'to' if add is not None else 'from'} {record_id}")
+    return 0
+
+
+def curate_anchor(root: Path, record_id: str, add: str | None = None,
+                  remove: str | None = None) -> int:
+    records = _records_for_mutation(root)
+    if records is None:
+        return 1
+    if record_id not in records:
+        print(f"Unknown record id: {record_id}", file=sys.stderr)
+        return 1
+    raw = (add or remove or "").strip()
+    try:
+        normalized = normalize_anchors([raw])
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    anchor = normalized[0]
+    meta = dict(records[record_id]["meta"])
+    anchors = list(records[record_id]["anchors"])
+    if add is not None:
+        if anchor in anchors:
+            print(f"Record {record_id} already has anchor {anchor}")
+            return 0
+        anchors.append(anchor)
+        action = "Added"
+    else:
+        if anchor not in anchors:
+            print(f"Record {record_id} does not have anchor {anchor}", file=sys.stderr)
+            return 1
+        anchors.remove(anchor)
+        action = "Removed"
+    if anchors:
+        meta["anchors"] = anchors
+    else:
+        meta.pop("anchors", None)
+    meta["updated_at"] = datetime.now().astimezone().replace(microsecond=0).isoformat()
+    if not _publish_record_updates(root, records, {record_id: meta}):
+        return 1
+    print(f"{action} anchor {anchor} {'to' if add is not None else 'from'} {record_id}")
     return 0
 
 
@@ -612,6 +652,22 @@ def new_record(root: Path, args: argparse.Namespace) -> int:
     else:
         expires_line = "null"
 
+    anchors_raw = getattr(args, "anchors", None)
+    anchors_list: list[str] = []
+    if anchors_raw:
+        raw_items = [part.strip() for part in str(anchors_raw).split(",") if part.strip()]
+        try:
+            anchors_list = normalize_anchors(raw_items)
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+    anchors_block = ""
+    if anchors_list:
+        dumped_anchors = yaml.safe_dump(
+            anchors_list, default_flow_style=False, allow_unicode=True
+        ).strip()
+        anchors_block = f"\nanchors:\n{dumped_anchors}"
+
     content = f"""---
 schema_version: 1
 id: {rid}
@@ -627,7 +683,7 @@ topics:
 created_at: {now}
 updated_at: {now}
 expires_at: {expires_line}
-relations: {{}}
+relations: {{}}{anchors_block}
 ---
 
 # {args.title}

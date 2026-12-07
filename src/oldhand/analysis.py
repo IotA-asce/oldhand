@@ -33,7 +33,7 @@ from .constants import (
     TYPE_DIRS,
 )
 from .workspace import _atomic_write, archive_lock, schema_path
-from .records import is_expired
+from .records import check_anchor_drift, is_expired
 from .validation import validate_records
 from .indexing import ensure_db, read_meta, warn_index_state
 from .search import _eval_path, _eval_scores, _run_eval, search
@@ -72,9 +72,38 @@ _DUP_STOP = {"the", "and", "for", "that", "with", "from", "not", "are", "was",
              "in", "on", "a", "an", "by", "at", "be", "as", "or", "if", "so"}
 
 
+PROHIBITIVE_POLARITY_RE = re.compile(
+    r"\b(?:never|must not|do not|don't|cannot|can't|forbid(?:den)?|prohibit(?:ed)?|avoid|replaces?|instead of)\b",
+    re.I,
+)
+
+MANDATORY_POLARITY_RE = re.compile(
+    r"\b(?:always|must(?!\s+not)|require[ds]?|allow(?:ed|s)?|enable[ds]?|merges?)\b",
+    re.I,
+)
+
+
 def _dup_tokens(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9]+", text.lower())
             if len(w) > 3 and w not in _DUP_STOP}
+
+
+_NEGATED_MANDATORY_RE = re.compile(
+    r"\b(?:never|not|don't|can't|cannot|avoid)\s+(?:\w+\s+){0,2}"
+    r"(?:merg\w*|allow\w*|enabl\w*|requir\w*)\b",
+    re.I,
+)
+
+
+def _summary_polarity(text: str) -> str | None:
+    has_prohib = bool(PROHIBITIVE_POLARITY_RE.search(text))
+    cleaned = _NEGATED_MANDATORY_RE.sub(" ", text)
+    has_mand = bool(MANDATORY_POLARITY_RE.search(cleaned))
+    if has_prohib and not has_mand:
+        return "prohibitive"
+    if has_mand and not has_prohib:
+        return "mandatory"
+    return None
 
 
 def conflicts(root: Path, threshold: float) -> int:
@@ -94,11 +123,16 @@ def conflicts(root: Path, threshold: float) -> int:
     con = ensure_db(root)
     try:
         rows = con.execute(
-            """SELECT e.id, e.title, e.summary, e.body, e.status, e.expires_at, e.path,
-                      c.name AS coll, c.root_path
+            """SELECT e.id, e.title, e.summary, e.body, e.status, e.expires_at,
+                      e.updated_at, e.path, c.name AS coll, c.root_path
                FROM entries e JOIN collections c ON c.id=e.collection_id
                ORDER BY c.name, e.title"""
         ).fetchall()
+        anchors_by_id: dict[str, list[str]] = {}
+        for item in con.execute(
+            "SELECT entry_id, anchor_path FROM entry_anchors ORDER BY anchor_path"
+        ).fetchall():
+            anchors_by_id.setdefault(str(item["entry_id"]), []).append(str(item["anchor_path"]))
         # Any relation at all means a person has already looked at this pair.
         linked: set[frozenset[str]] = {
             frozenset((str(r["source_entry_id"]), str(r["target_entry_id"])))
@@ -113,13 +147,22 @@ def conflicts(root: Path, threshold: float) -> int:
 
     records = [dict(r) for r in rows]
 
-    stale_summary, declared_stale, expired_current = [], [], []
+    stale_summary, declared_stale, expired_current, drifted_anchors = [], [], [], []
+    git_cache: dict[tuple[Path, str], str | None] = {}
     for r in records:
         summary = str(r["summary"]).lower()
         body = str(r["body"]).lower()
         status = str(r["status"])
         if status not in RETIRED_STATUSES and is_expired(r["expires_at"]):
             expired_current.append(r)
+        if status not in RETIRED_STATUSES:
+            rec_anchors = anchors_by_id.get(str(r["id"]), [])
+            if rec_anchors:
+                drift = check_anchor_drift(
+                    Path(r["root_path"]), rec_anchors, str(r["updated_at"]), git_cache=git_cache,
+                )
+                if drift:
+                    drifted_anchors.append((r, drift))
 
         m = CORRECTION_RE.search(str(r["body"]))
         body_corrects = bool(m)
@@ -146,45 +189,62 @@ def conflicts(root: Path, threshold: float) -> int:
         if says_stale and not kept and status not in RETIRED_STATUSES:
             declared_stale.append(r)
 
-    # Near-duplicates over title + summary only. Bodies are long enough that
-    # any two records about the same subsystem look similar; the summary is
-    # where a record states what it is actually about.
-    # Both sides need enough distinctive vocabulary for overlap to mean
-    # anything. Below this a record is a slogan, and slogans collide.
+    # Near-duplicates and opposite-polarity hints over title + summary only,
+    # indexed via inverted token postings to skip zero-overlap pairs.
     MIN_TOKENS = 6
     toks = [(_dup_tokens(f"{r['title']} {r['summary']}"), r) for r in records]
-    pairs = []
-    already_resolved = 0
-    for i in range(len(toks)):
-        a_tok, a = toks[i]
-        if len(a_tok) < MIN_TOKENS:
+    polarities = [_summary_polarity(f"{r['title']} {r['summary']}") for r in records]
+    postings: dict[str, list[int]] = {}
+    for idx, (tok, _r) in enumerate(toks):
+        if len(tok) < MIN_TOKENS:
             continue
-        for j in range(i + 1, len(toks)):
-            b_tok, b = toks[j]
-            if len(b_tok) < MIN_TOKENS:
-                continue
-            inter = len(a_tok & b_tok)
-            if not inter:
-                continue
-            # Jaccard, not containment. Dividing by the smaller set made every
-            # short summary a near-duplicate of everything: an 8-token summary
-            # needed only 6 shared words to score 75%, and one such record
-            # appeared in four of eighteen reported pairs on its length alone.
-            # Jaccard charges for what the two records do NOT share, so a long
-            # record and a short one can no longer look identical.
-            score = inter / len(a_tok | b_tok)
-            if score < threshold:
-                continue
-            if frozenset((str(a["id"]), str(b["id"]))) in linked:
+        for w in tok:
+            postings.setdefault(w, []).append(idx)
+    inter_counts: dict[tuple[int, int], int] = {}
+    for indices in postings.values():
+        if len(indices) < 2:
+            continue
+        for pos_a in range(len(indices)):
+            i = indices[pos_a]
+            for pos_b in range(pos_a + 1, len(indices)):
+                j = indices[pos_b]
+                key = (i, j)
+                inter_counts[key] = inter_counts.get(key, 0) + 1
+
+    polarity_floor = max(0.25, threshold - 0.10)
+    pairs = []
+    polarity_pairs = []
+    already_resolved = 0
+    for (i, j), inter in inter_counts.items():
+        a_tok, a = toks[i]
+        b_tok, b = toks[j]
+        score = inter / (len(a_tok) + len(b_tok) - inter)
+        is_linked = frozenset((str(a["id"]), str(b["id"]))) in linked
+        if score >= threshold:
+            if is_linked:
                 already_resolved += 1
-                continue
-            pairs.append((score, a, b))
+            else:
+                pairs.append((score, a, b))
+        if (
+            not is_linked
+            and score >= polarity_floor
+            and str(a["status"]) not in RETIRED_STATUSES
+            and str(b["status"]) not in RETIRED_STATUSES
+            and not is_expired(a["expires_at"])
+            and not is_expired(b["expires_at"])
+        ):
+            pol_a, pol_b = polarities[i], polarities[j]
+            if pol_a and pol_b and pol_a != pol_b:
+                polarity_pairs.append((score, a, b, pol_a, pol_b))
     pairs.sort(key=lambda x: -x[0])
+    polarity_pairs.sort(key=lambda x: -x[0])
 
     print(f"checked {len(records)} record(s)")
     print(f"  summaries hiding a correction : {len(stale_summary)}")
     print(f"  declared stale, status current: {len(declared_stale)}")
     print(f"  expired, status current       : {len(expired_current)}")
+    print(f"  drifted/missing code anchors  : {len(drifted_anchors)}")
+    print(f"  possible polarity conflicts   : {len(polarity_pairs)}")
     print(f"  near-duplicate pairs          : {len(pairs)}")
     if already_resolved:
         print(f"  ({already_resolved} more overlap but are already linked, so not reported)")
@@ -236,6 +296,37 @@ def conflicts(root: Path, threshold: float) -> int:
             print(f"  {r['coll']}/{r['title'][:56]}")
             print(f"     id: {r['id']}   status: {r['status']}   expires_at: {r['expires_at']}")
 
+    if drifted_anchors:
+        print()
+        print("=" * 68)
+        print("ANCHORED CODE DRIFTED OR MISSING")
+        print("=" * 68)
+        print("Anchored source files are missing or have newer git commits than")
+        print("the record's `updated_at`. Verify whether the record still holds.")
+        print()
+        for r, drift in drifted_anchors[:20]:
+            detail = ", ".join(f"{d['path']} ({d['state']})" for d in drift[:4])
+            print(f"  {r['coll']}/{r['title'][:56]}")
+            print(f"     id: {r['id']}   {detail}")
+        if len(drifted_anchors) > 20:
+            print(f"  ... and {len(drifted_anchors) - 20} more")
+
+    if polarity_pairs:
+        print()
+        print("=" * 68)
+        print("POSSIBLE POLARITY CONTRADICTIONS")
+        print("=" * 68)
+        print("Advisory only: two active records share a subject with opposite")
+        print("polarity cues (e.g. 'never' vs. 'always'). Inspect and link with")
+        print("`oldhand relate ... contradicts ...` or `oldhand supersede` if real.")
+        print()
+        for score, a, b, pol_a, pol_b in polarity_pairs[:15]:
+            print(f"  {score:.0%} overlap  ({pol_a} vs {pol_b})")
+            print(f"     {a['coll']}/{a['title'][:54]} ({a['id']})")
+            print(f"     {b['coll']}/{b['title'][:54]} ({b['id']})")
+        if len(polarity_pairs) > 15:
+            print(f"  ... and {len(polarity_pairs) - 15} more")
+
     if pairs:
         print()
         print("=" * 68)
@@ -253,7 +344,10 @@ def conflicts(root: Path, threshold: float) -> int:
         if len(pairs) > 20:
             print(f"  ... and {len(pairs) - 20} more")
 
-    total = len(stale_summary) + len(declared_stale) + len(expired_current) + len(pairs)
+    total = (
+        len(stale_summary) + len(declared_stale) + len(expired_current)
+        + len(drifted_anchors) + len(polarity_pairs) + len(pairs)
+    )
     if not total:
         print()
         print("No contradictions found.")

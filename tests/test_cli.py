@@ -1815,6 +1815,215 @@ class LoreTests(unittest.TestCase):
         tb.join(timeout=5.0)
         self.assertEqual(order, ["a_start", "a_end", "b_start", "b_end"])
 
+    def test_normalize_anchors_and_drift_detection(self):
+        with self.assertRaises(ValueError):
+            oldhand.normalize_anchors(["../escape.py"])
+        with self.assertRaises(ValueError):
+            oldhand.normalize_anchors(["/abs/path.py"])
+        with self.assertRaises(ValueError):
+            oldhand.normalize_anchors(["C:\\win\\abs.py"])
+        self.assertEqual(
+            oldhand.normalize_anchors(["./src\\oldhand/search.py", "src/oldhand/search.py"]),
+            ["src/oldhand/search.py"],
+        )
+
+        # Create a real git repo in a subdir or use self.root as a git repo
+        src_dir = self.root / "src"
+        src_dir.mkdir()
+        target_file = src_dir / "loader.py"
+        target_file.write_text("x = 1\n", encoding="utf-8")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=git_env, check=True)
+        subprocess.run(["git", "add", "src/loader.py"], cwd=self.root, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "init", "--date", "2026-09-01T00:00:00+00:00"],
+            cwd=self.root,
+            env={**git_env, "GIT_COMMITTER_DATE": "2026-09-01T00:00:00+00:00"},
+            check=True,
+        )
+
+        self._write_custom_record(
+            "anchored_ok",
+            anchors=["src/loader.py"],
+            updated_at="2026-09-17T00:00:00+00:00",
+            summary="Loader config semantics before drift.",
+        )
+        self._write_custom_record(
+            "anchored_missing",
+            anchors=["src/deleted.py"],
+            updated_at="2026-09-17T00:00:00+00:00",
+            summary="Record pointing to missing file.",
+        )
+        self.assertEqual(oldhand.rebuild(self.root, quiet=True), 0)
+
+        # Modify src/loader.py and commit AFTER updated_at (2026-09-17)
+        target_file.write_text("x = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "src/loader.py"], cwd=self.root, env=git_env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "update loader", "--date", "2026-10-01T00:00:00+00:00"],
+            cwd=self.root,
+            env={**git_env, "GIT_COMMITTER_DATE": "2026-10-01T00:00:00+00:00"},
+            check=True,
+        )
+
+        self.output.seek(0)
+        self.output.truncate()
+        oldhand.doctor(self.root, limit=None)
+        doc_out = self.output.getvalue()
+        self.assertIn("drifted/missing anchored records: 2", doc_out)
+        self.assertIn("DRIFTED OR MISSING CODE ANCHORS", doc_out)
+        self.assertIn("src/loader.py (modified)", doc_out)
+        self.assertIn("src/deleted.py (missing)", doc_out)
+
+        self.output.seek(0)
+        self.output.truncate()
+        oldhand.conflicts(self.root, threshold=0.35)
+        con_out = self.output.getvalue()
+        self.assertIn("drifted/missing code anchors  : 2", con_out)
+        self.assertIn("ANCHORED CODE DRIFTED OR MISSING", con_out)
+
+    def test_context_for_files_channels_expand_and_metrics_safety(self):
+        self._write_custom_record(
+            "by_anchor",
+            anchors=["src/billing/invoice.py"],
+            summary="Billing rounding invariant for tax calculations.",
+            relations={"depends_on": ["dep_tax"]},
+        )
+        self._write_custom_record(
+            "dep_tax",
+            summary="Currency precision must use integer minor units.",
+        )
+        self._write_custom_record(
+            "by_mention",
+            summary="Note mentioning invoice_worker.py retry backoff.",
+        )
+        self._write_custom_record(
+            "by_lexical",
+            summary="Retry behavior for settlement webhooks.",
+        )
+        self.assertEqual(oldhand.rebuild(self.root, quiet=True), 0)
+
+        rc = oldhand.context_for_files(
+            self.root,
+            files=["src/billing/invoice.py", "src/jobs/invoice_worker.py"],
+            limit=5,
+            expand=True,
+            json_output=True,
+        )
+        self.assertEqual(rc, 0)
+        payload = json.loads(self.output.getvalue())
+        ids = [r["id"] for r in payload["results"]]
+        self.assertEqual(ids[0], "by_anchor")
+        self.assertIn("anchor", payload["results"][0]["match_reasons"])
+        self.assertIn("by_mention", ids)
+        self.assertIn("dep_tax", ids)
+        # context_for_files must not emit unknown action rows into retrieval.jsonl
+        log_path = self.root / ".oldhand" / "retrieval.jsonl"
+        self.assertFalse(log_path.exists())
+
+    def test_conflicts_postings_and_polarity_contradiction_hints(self):
+        self._write_custom_record(
+            "cfg_a",
+            title="Staging config replacement behavior",
+            summary="Staging override files never merge base configuration keys.",
+        )
+        self._write_custom_record(
+            "cfg_b",
+            title="Staging config merge behavior",
+            summary="Staging override files always merge base configuration keys.",
+        )
+        self._write_custom_record(
+            "linked_a",
+            title="Cache isolation across users",
+            summary="Authorization caches never share responses across users.",
+            relations={"contradicts": ["linked_b"]},
+        )
+        self._write_custom_record(
+            "linked_b",
+            title="Cache sharing across users",
+            summary="Authorization caches always share responses across users.",
+        )
+        self.assertEqual(oldhand.rebuild(self.root, quiet=True), 0)
+
+        oldhand.conflicts(self.root, threshold=0.35)
+        out = self.output.getvalue()
+        self.assertIn("possible polarity conflicts   : 1", out)
+        self.assertIn("POSSIBLE POLARITY CONTRADICTIONS", out)
+        self.assertIn("cfg_a", out)
+        self.assertIn("cfg_b", out)
+        self.assertNotIn("linked_a", out)
+
+    def test_show_section_extracts_nested_disambiguates_and_excludes_obsidian(self):
+        path = self.root / "memory" / "long_note.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "---\n"
+            "schema_version: 1\n"
+            "id: long_note\n"
+            "type: investigation\n"
+            "status: current\n"
+            "importance: normal\n"
+            "scope: repository\n"
+            "risk: low\n"
+            "durability: long_lived\n"
+            "evidence: verified\n"
+            "topics: [testing]\n"
+            "created_at: 2026-09-17T00:00:00+00:00\n"
+            "updated_at: 2026-09-17T00:00:00+00:00\n"
+            "relations: {}\n"
+            "---\n\n"
+            "# Long Investigation\n\n"
+            "## Summary\n\n"
+            "Detailed summary of retry and auth findings.\n\n"
+            "## Knowledge\n\n"
+            "Top-level knowledge intro.\n\n"
+            "### Retries\n\n"
+            "Knowledge retry details with exponential backoff.\n\n"
+            "## Verification\n\n"
+            "### Retries\n\n"
+            "Verified retry behavior in staging.\n\n"
+            "<!-- oldhand:graph:start -->\n"
+            "## Obsidian graph\n\n"
+            "Topics: [testing](../../_topics/testing.md)\n\n"
+            "<!-- oldhand:graph:end -->\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(oldhand.rebuild(self.root, quiet=True), 0)
+
+        # Disambiguated parent > child path
+        rc = oldhand.show(self.root, "long_note", json_output=True, section="Verification > Retries")
+        self.assertEqual(rc, 0)
+        payload = json.loads(self.output.getvalue())
+        self.assertTrue(payload["partial"])
+        self.assertTrue(payload["omitted_other_sections"])
+        self.assertEqual(len(payload["matches"]), 1)
+        self.assertIn("Verified retry behavior in staging.", payload["matches"][0]["content"])
+        self.assertNotIn("Obsidian graph", "\n".join(payload["available_sections"]))
+
+        # Parent ## Knowledge includes its nested ### Retries
+        self.output.seek(0)
+        self.output.truncate()
+        rc = oldhand.show(self.root, "long_note", json_output=False, section="Knowledge")
+        self.assertEqual(rc, 0)
+        text_out = self.output.getvalue()
+        self.assertIn("[PARTIAL EXCERPT:", text_out)
+        self.assertIn("Knowledge retry details", text_out)
+        self.assertNotIn("Verified retry behavior", text_out)
+
+        # Missing section fails with exit 1 and lists available sections
+        self.output.seek(0)
+        self.output.truncate()
+        self.errors.seek(0)
+        self.errors.truncate()
+        rc = oldhand.show(self.root, "long_note", section="Nonexistent")
+        self.assertEqual(rc, 1)
+        self.assertIn("Available sections:", self.errors.getvalue())
+        self.assertIn("Knowledge > Retries", self.errors.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
