@@ -8,6 +8,8 @@ released versions.
 
 ## [Unreleased]
 
+## [0.7.0b1] - 2026-12-10
+
 ### Added
 
 - Abstention (`"expect": []`) evaluation and regression checks in
@@ -173,6 +175,8 @@ moved to `tests/`. Behaviour is unchanged; 187 tests pass on Python
 
 ## [Unreleased]
 
+## [0.7.0b1] - 2026-12-10
+
 ### Added
 
 - Community, security, and contribution guidance for the public launch.
@@ -225,7 +229,8 @@ from a README or source version string; the next public release will receive
 an explicit dated section only when its annotated tag and GitHub Release are
 published.
 
-[Unreleased]: https://github.com/IotA-asce/oldhand/compare/v0.6.0b3...HEAD
+[Unreleased]: https://github.com/IotA-asce/oldhand/compare/v0.7.0b1...HEAD
+[0.7.0b1]: https://github.com/IotA-asce/oldhand/compare/v0.6.0b3...v0.7.0b1
 [0.6.0b3]: https://github.com/IotA-asce/oldhand/compare/v0.6.0b2...v0.6.0b3
 [0.6.0b2]: https://github.com/IotA-asce/oldhand/compare/v0.6.0b1...v0.6.0b2
 [0.6.0b1]: https://github.com/IotA-asce/oldhand/releases/tag/v0.6.0b1

@@ -72,12 +72,12 @@ python3 -B docs/make_demo_svg.py    # redraw the image from its output
 ## Install
 
 ```bash
-pipx install oldhand==0.6.0b3      # or: pip install --upgrade --pre oldhand
+pipx install oldhand==0.7.0b1      # or: pip install --upgrade --pre oldhand
 oldhand init ~/knowledge
 export OLDHAND_ROOT=~/knowledge
 ```
 
-> This is a **beta** (`0.6.0b3`), so `pip` needs `--pre` unless you pin the
+> This is a **beta** (`0.7.0b1`), so `pip` needs `--pre` unless you pin the
 > version. It has had no external users yet.
 
 Python 3.10+ on Windows, macOS, and Linux. No account, server, API key, model,
