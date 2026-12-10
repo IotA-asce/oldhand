@@ -201,6 +201,9 @@ Default search:
 
 - uses SQLite FTS5 (`porter unicode61 remove_diacritics 2`) rather than asking the LLM to scan files;
 - filters English query stopwords (falling back cleanly when a query contains only stopwords);
+- expands camelCase, snake_case, dotted, and `SCREAMING_SNAKE_CASE` identifiers symmetrically across both indexing and `fts_query()`, while boosting contiguous double-quoted phrases (`"exact phrase"`) and exact identifier hits inside the bounded text-score range;
+- scores section rows without duplicating parent title terms so short tangent sections do not hijack dedicated records while deep sections remain reachable;
+- weights multi-term matches by atomic query-term coordination so matching more distinct query terms outranks single-term repetition;
 - excludes `superseded`, `deprecated`, and expired (`expires_at` in the past) records unless `--history` or `--status` is specified;
 - surfaces active `contradicts` warnings and `caused_by`/`depends_on` context inline, with optional `--expand` for 1-hop active causal/dependency neighbor expansion;
 - returns ranked summaries rather than full bodies;
@@ -589,7 +592,8 @@ handling. Native record links are included in `0.6.0b2` and later; PyPI
 ## Eval
 
 `oldhand eval` measures retrieval against `eval/queries.jsonl`, one JSON object
-per line: `{"q": "...", "expect": ["<id>", ...]}`.
+per line: `{"q": "...", "expect": ["<id>", ...]}` (or `"expect": []` for
+negative/abstention queries where returning zero records is the expected answer).
 
 ```bash
 oldhand eval --save baseline       # record where things stand

@@ -16,6 +16,7 @@ import uuid
 
 from .constants import (
     ATTRIBUTION_WINDOW_SECONDS,
+    INDEX_LAYOUT_VERSION,
     RELATION_TYPES,
     SECTION_MARKER,
     TOKENIZER_SIGNATURE,
@@ -79,7 +80,9 @@ def split_sections(body: str) -> list[tuple[str, str]]:
     return out
 
 
-_IDENT = re.compile(r"\b(?=\w*[a-z])(?=\w*[A-Z_.])[A-Za-z][A-Za-z0-9_.]{2,}\b")
+_IDENT = re.compile(
+    r"\b(?:(?=\w*[a-z])(?=\w*[A-Z_.])|(?=\w*[A-Z])(?=\w*[_.]))[A-Za-z][A-Za-z0-9_.]{2,}\b"
+)
 
 
 _CAMEL = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z]+")
@@ -210,8 +213,8 @@ def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
             "INSERT INTO entry_fts(entry_id, title, summary, body, topics)"
             " VALUES (?,?,?,?,?)",
             (rid,
-             f'{r["title"]} {heading} {expand_identifiers(heading)}',
              "",
+             f"{heading} {expand_identifiers(heading)}".strip(),
              passage + " " + expand_identifiers(passage),
              " ".join(r["topics"]) + " " + SECTION_MARKER),
         )
@@ -298,6 +301,7 @@ def rebuild(root: Path, strict: bool = False, quiet: bool = False) -> int:
 
             for key, value in (
                 ("schema", "1"),
+                ("index_layout", INDEX_LAYOUT_VERSION),
                 ("oldhand_version", OLDHAND_VERSION),
                 ("tokenizer", TOKENIZER_SIGNATURE),
                 ("skipped_count", str(len(errors))),
@@ -533,6 +537,7 @@ def ensure_db(root: Path) -> sqlite3.Connection:
     schema = read_meta(con, "schema")
     built_by = read_meta(con, "oldhand_version") or read_meta(con, "lore_version")
     tokenizer = read_meta(con, "tokenizer")
+    index_layout = read_meta(con, "index_layout")
     has_anchors_table = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entry_anchors'"
     ).fetchone() is not None
@@ -541,6 +546,7 @@ def ensure_db(root: Path) -> sqlite3.Connection:
         schema != "1"
         or built_by != OLDHAND_VERSION
         or tokenizer != TOKENIZER_SIGNATURE
+        or index_layout != INDEX_LAYOUT_VERSION
         or not has_anchors_table
         or not stored
     ):

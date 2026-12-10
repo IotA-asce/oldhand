@@ -10,6 +10,11 @@ released versions.
 
 ### Added
 
+- Abstention (`"expect": []`) evaluation and regression checks in
+  `oldhand eval` (`abstention_queries`, `abstention_rate`) and privacy-audited
+  `oldhand metrics --full --export`.
+- Quoted exact-phrase queries (`"exact phrase"`) and exact compound-identifier
+  priority in `fts_query()` and `search()`.
 - Corpus and ranker identity provenance (`corpus_sha256`, `ranker_id`,
   `ranker_sha256`, `ranker_config`) in `oldhand eval --save`, plus explicit
   comparison classification (`fixed-input`, `archive-changed`, `ranker-changed`,
@@ -59,6 +64,12 @@ released versions.
 
 ### Changed
 
+- Targeted R7 retrieval refinements: separated section-row headings from parent
+  titles in FTS indexing (`index_layout` v2) to eliminate section-title IDF
+  distortion, broadened `_IDENT` to `SCREAMING_SNAKE_CASE` with symmetric
+  query-side expansion, and added bounded query-term coordination scoring
+  (all within `[0, TEXT_WEIGHT]` so metadata ceilings and synthetic benchmark
+  scores stay unchanged at `1.0`).
 - FTS5 indexing now uses `porter unicode61 remove_diacritics 2` stemming,
   query stopword filtering, and query-independent BM25 saturation scoring
   (synthetic benchmark `recall@1/3/5` and `MRR@5` stay `1.0` with stopword

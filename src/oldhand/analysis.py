@@ -616,8 +616,10 @@ def collect_metrics(root: Path, full: bool = False, *,
             if cases:
                 res = _run_eval(root, cases)
                 s = _eval_scores(res)
-                m["eval"] = {"queries": len(cases),
-                             **{k: round(v, 3) for k, v in s.items()}}
+                m["eval"] = {
+                    "queries": len(cases),
+                    **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in s.items()},
+                }
     return m
 
 
@@ -643,6 +645,7 @@ METRICS_EXPORT_KEYS = {
     "feedback", "raw_events", "judgments", "corrections", "useful_rate",
     "by_label", "by_sufficiency", "by_changed_task", "by_judge",
     "max", "queries", "recall@1", "recall@3", "recall@5", "mrr",
+    "abstention_queries", "abstention_rate",
 } | ENTRY_TYPES | STATUSES | IMPORTANCE | SCOPES | RISKS | DURABILITY | EVIDENCE | (
     FEEDBACK_LABELS | FEEDBACK_SUFFICIENCY | FEEDBACK_CHANGED_TASK | FEEDBACK_JUDGES
 )
@@ -1043,8 +1046,12 @@ def metrics(root: Path, full: bool, export: str | None, *,
             print(f"  findability        {m['findability']:.0%}")
     if "eval" in m:
         e = m["eval"]
+        abst = (
+            f"  abstention {e['abstention_rate']:.0%}"
+            if "abstention_rate" in e else ""
+        )
         print(f"  eval               r@1 {e['recall@1']:.0%}  r@3 {e['recall@3']:.0%}  "
-              f"MRR {e['mrr']:.2f}  ({e['queries']} queries)")
+              f"MRR {e['mrr']:.2f}{abst}  ({e['queries']} queries)")
     if not full:
         print()
         print("  (findability and eval need --full: several hundred searches)")

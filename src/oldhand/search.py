@@ -16,8 +16,11 @@ from .constants import (
     DURABILITY_BOOST,
     EVIDENCE_BOOST,
     EVIDENCE_THRESHOLD,
+    EXACT_MATCH_BOOST,
     GRAPH_EXPAND_DECAY,
     IMPORTANCE_BOOST,
+    INDEX_LAYOUT_VERSION,
+    QUERY_COORD_FLOOR,
     QUERY_STOPWORDS,
     QUERY_WORD_RE,
     RELEVANCE_POOL,
@@ -35,7 +38,9 @@ from .constants import (
 from .records import check_anchor_drift, extract_sections, is_expired
 from .workspace import display_path
 from .indexing import (
+    _IDENT,
     ensure_db,
+    expand_identifiers,
     find_recent_search_event,
     log_retrieval,
     new_event_id,
@@ -72,15 +77,95 @@ def _finalize_budget_json(payload: dict[str, Any]) -> str:
     return rendered
 
 
+def _extract_query_signals(raw_query: str) -> tuple[list[str], list[str]]:
+    """Extract multi-word double-quoted phrases and compound identifiers from `raw_query`."""
+    phrases: list[str] = []
+    seen_phrases: set[str] = set()
+    for raw_phrase in re.findall(r'"([^"]+)"', raw_query):
+        norm = " ".join(raw_phrase.strip().lower().split())
+        if len(QUERY_WORD_RE.findall(norm)) >= 2 and norm not in seen_phrases:
+            seen_phrases.add(norm)
+            phrases.append(norm)
+    exact_idents: list[str] = []
+    seen_idents: set[str] = set()
+    for match in _IDENT.finditer(raw_query):
+        ident = match.group(0).lower()
+        if ident not in seen_idents:
+            seen_idents.add(ident)
+            exact_idents.append(ident)
+    return phrases, exact_idents
+
+
+def _term_stem_key(word: str) -> str:
+    """Lightweight deterministic stem key for query-term coverage scoring."""
+    w = word.lower()
+    if len(w) <= 3:
+        return w
+    if w.endswith(("ies", "ied")) and len(w) > 4:
+        w = w[:-3] + "i"
+    elif w.endswith("ing") and len(w) > 5:
+        w = w[:-3]
+    elif w.endswith("es") and len(w) > 4 and not w.endswith(("ss", "us", "is")):
+        w = w[:-2]
+    elif w.endswith("ed") and len(w) > 4:
+        w = w[:-2]
+    elif w.endswith("s") and len(w) > 3 and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+    if w.endswith("e") and len(w) >= 4:
+        w = w[:-1]
+    elif w.endswith("y") and len(w) >= 4:
+        w = w[:-1] + "i"
+    return w
+
+
+def _row_term_coverage(row: Any, atomic_qwords: set[str], from_section: bool) -> float:
+    """Fraction of atomic query terms covered by this FTS candidate row."""
+    if len(atomic_qwords) <= 1:
+        return 1.0
+    if from_section:
+        text = f"{row['fts_summary']} {row['fts_body']} {row['fts_topics']}"
+    else:
+        text = (
+            f"{row['title']} {row['summary']} {row['body']} "
+            f"{row['fts_summary']} {row['fts_topics']}"
+        )
+    text_lower = text.lower()
+    row_words = set(re.findall(r"[a-z0-9]+", text_lower))
+    row_stems = {_term_stem_key(w) for w in row_words}
+    hits = 0
+    for term in atomic_qwords:
+        t_low = term.lower()
+        if t_low in row_words or _term_stem_key(t_low) in row_stems or (
+            re.search(r"[._:/-]", t_low) and t_low in text_lower
+        ):
+            hits += 1
+    return hits / len(atomic_qwords)
+
+
 def fts_query(text: str) -> tuple[str, set[str]]:
+    phrases, _ = _extract_query_signals(text)
     words = QUERY_WORD_RE.findall(text.lower())
     words = [w for w in words if len(w) > 1]
     if not words:
         raise ValueError("query contains no searchable terms")
     filtered = [w for w in words if w not in QUERY_STOPWORDS]
     chosen = filtered or words
-    escaped = [f'"{w.replace(chr(34), "")}"' for w in chosen]
-    return " OR ".join(escaped), set(chosen)
+    expanded = [
+        w for w in expand_identifiers(text).split()
+        if len(w) > 1 and w not in QUERY_STOPWORDS
+    ]
+    terms: list[str] = []
+    seen_terms: set[str] = set()
+    for phrase in phrases:
+        if phrase not in seen_terms:
+            seen_terms.add(phrase)
+            terms.append(phrase)
+    for w in [*chosen, *expanded]:
+        if w not in seen_terms:
+            seen_terms.add(w)
+            terms.append(w)
+    escaped = [f'"{t.replace(chr(34), "")}"' for t in terms]
+    return " OR ".join(escaped), set(chosen) | set(expanded)
 
 
 def _record_graph_context(con: Any, record_id: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
@@ -280,7 +365,9 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
             params.append(topic_key)
 
         select = """SELECT e.*, c.name AS collection_name,
-                           f.topics AS fts_topics, bm25(entry_fts, 0.0, 8.0, 6.0, 1.0, 3.0) AS bm
+                           f.topics AS fts_topics, f.summary AS fts_summary,
+                           f.body AS fts_body,
+                           bm25(entry_fts, 0.0, 8.0, 6.0, 1.0, 3.0) AS bm
                     FROM entry_fts f
                     JOIN entries e ON e.id=f.entry_id
                     JOIN collections c ON c.id=e.collection_id
@@ -443,13 +530,16 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 )
             return 0
 
-        # Saturation transform over raw BM25 strength (-bm25 > 0) keeps scores
-        # query-independent so a single weak hit never gets 60/60 and a weak
-        # safety-net hit never distorts the scale of stronger matches.
+        # Saturation transform over raw BM25 strength (-bm25 > 0) paired with
+        # query-term coordination and bounded exact phrase/identifier match boost
+        # so multi-term relevance stays bounded within [0, TEXT_WEIGHT].
+        phrases, exact_idents = _extract_query_signals(query)
+        ident_set = set(exact_idents)
+        atomic_qwords = {w for w in qwords if w not in ident_set} or set(qwords)
         ranked = []
         for row in rows:
             strength = max(0.0, -float(row["bm"]))
-            text_score = (
+            raw_text_score = (
                 TEXT_WEIGHT * (strength / (strength + BM25_SATURATION_K))
                 if strength > 0
                 else 0.0
@@ -457,6 +547,19 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
             topics = {x.lower() for x in str(row["fts_topics"]).split()}
             from_section = SECTION_MARKER in topics
             topics.discard(SECTION_MARKER)
+            coverage = _row_term_coverage(row, atomic_qwords, from_section)
+            coord = QUERY_COORD_FLOOR + (1.0 - QUERY_COORD_FLOOR) * coverage
+            text_score = raw_text_score * coord
+            if phrases or exact_idents:
+                if from_section:
+                    haystack = f"{row['fts_summary']}\n{row['fts_body']}".lower()
+                else:
+                    haystack = f"{row['title']}\n{row['summary']}\n{row['body']}".lower()
+                exact_hits = sum(1 for p in phrases if p in haystack) + sum(
+                    1 for ident in exact_idents if ident in haystack
+                )
+                if exact_hits:
+                    text_score = min(TEXT_WEIGHT, text_score + EXACT_MATCH_BOOST)
             topic_bonus = min(TOPIC_BOOST_CAP, len(qwords & topics) * TOPIC_BOOST_PER_HIT)
             score = (
                 text_score
@@ -1749,7 +1852,10 @@ def _run_eval(root: Path, cases: list[dict]) -> list[dict]:
             if rid in expect:
                 rank = i
                 break
-        results.append({"q": query, "expect": expect, "rank": rank, "got": ids[:5]})
+        item: dict[str, Any] = {"q": query, "expect": expect, "rank": rank, "got": ids[:5]}
+        if not expect:
+            item["abstained"] = not ids
+        results.append(item)
     return results
 
 
@@ -1758,11 +1864,21 @@ def _eval_case_key(result: dict) -> str:
 
 
 def _eval_scores(results: list[dict]) -> dict:
-    n = len(results) or 1
-    out = {}
-    for k in (1, 3, 5):
-        out[f"recall@{k}"] = sum(1 for r in results if r["rank"] and r["rank"] <= k) / n
-    out["mrr"] = sum(1 / r["rank"] for r in results if r["rank"]) / n
+    answerable = [r for r in results if r.get("expect")]
+    abstention = [r for r in results if not r.get("expect")]
+    n = len(answerable)
+    out: dict[str, Any] = {}
+    if n:
+        for k in (1, 3, 5):
+            out[f"recall@{k}"] = sum(1 for r in answerable if r["rank"] and r["rank"] <= k) / n
+        out["mrr"] = sum(1 / r["rank"] for r in answerable if r["rank"]) / n
+    else:
+        for k in (1, 3, 5):
+            out[f"recall@{k}"] = 0.0
+        out["mrr"] = 0.0
+    if abstention:
+        out["abstention_queries"] = len(abstention)
+        out["abstention_rate"] = sum(1 for r in abstention if not r.get("got")) / len(abstention)
     return out
 
 
@@ -1772,9 +1888,12 @@ def _eval_ranker_info() -> dict[str, Any]:
         "\n".join(sorted(QUERY_STOPWORDS)).encode("utf-8")
     ).hexdigest()
     config = {
+        "index_layout_version": INDEX_LAYOUT_VERSION,
         "tokenizer": TOKENIZER_SIGNATURE,
         "text_weight": TEXT_WEIGHT,
         "bm25_saturation_k": BM25_SATURATION_K,
+        "query_coord_floor": QUERY_COORD_FLOOR,
+        "exact_match_boost": EXACT_MATCH_BOOST,
         "section_penalty": SECTION_PENALTY,
         "topic_boost_per_hit": TOPIC_BOOST_PER_HIT,
         "topic_boost_cap": TOPIC_BOOST_CAP,
@@ -1963,31 +2082,55 @@ def evaluate(root: Path, save: str | None, against: str | None) -> int:
                   "Save a fresh baseline before comparing ranks.", file=sys.stderr)
             return 1
         comparison_key = _eval_case_key if saved_digest is not None else lambda r: r["q"]
-        prior_ranks = {comparison_key(r): r["rank"] for r in prior["results"]}
+        prior_by_key = {comparison_key(r): r for r in prior["results"]}
 
     print(f"{'rank':>5}  {'was':>4}  query")
     regressions = 0
     improvements = 0
     for r in results:
-        rank = r["rank"] or 0
-        shown = str(rank) if rank else "-"
-        was = ""
-        if prior:
-            pr = prior_ranks.get(comparison_key(r))
-            if pr is not None:
-                was = str(pr) if pr else "-"
-                worse = (pr and rank and rank > pr) or (pr and not rank)
-                better = (not pr and rank) or (pr and rank and rank < pr)
-                if worse:
-                    regressions += 1
-                    shown += " !"
-                elif better:
-                    improvements += 1
+        is_abstention = not bool(r["expect"])
+        if is_abstention:
+            shown = "ok" if not r.get("got") else "fp"
+            was = ""
+            if prior:
+                pr_item = prior_by_key.get(comparison_key(r))
+                if pr_item is not None:
+                    was_ok = not bool(pr_item.get("got"))
+                    was = "ok" if was_ok else "fp"
+                    is_ok = not bool(r.get("got"))
+                    if was_ok and not is_ok:
+                        regressions += 1
+                        shown += " !"
+                    elif (not was_ok) and is_ok:
+                        improvements += 1
+        else:
+            rank = r["rank"] or 0
+            shown = str(rank) if rank else "-"
+            was = ""
+            if prior:
+                pr_item = prior_by_key.get(comparison_key(r))
+                if pr_item is not None:
+                    pr = pr_item["rank"]
+                    was = str(pr) if pr else "-"
+                    worse = (pr and rank and rank > pr) or (pr and not rank)
+                    better = (not pr and rank) or (pr and rank and rank < pr)
+                    if worse:
+                        regressions += 1
+                        shown += " !"
+                    elif better:
+                        improvements += 1
         print(f"{shown:>5}  {was:>4}  {r['q'][:58]}")
 
     print()
-    line = "  ".join(f"{k} {v:.0%}" for k, v in scores.items() if k != "mrr")
-    print(f"{line}  MRR {scores['mrr']:.2f}   ({len(results)} queries)")
+    line = "  ".join(
+        f"{k} {v:.0%}" for k, v in scores.items()
+        if k in ("recall@1", "recall@3", "recall@5")
+    )
+    abst_note = (
+        f"  abstention {scores['abstention_rate']:.0%} ({scores['abstention_queries']} no-answer)"
+        if "abstention_rate" in scores else ""
+    )
+    print(f"{line}  MRR {scores['mrr']:.2f}{abst_note}   ({len(results)} queries)")
 
     by_coll: dict[str, list] = {}
     for r in results:
