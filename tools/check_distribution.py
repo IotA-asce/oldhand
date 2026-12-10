@@ -54,9 +54,43 @@ def main() -> int:
         shown = json.loads(run("show", "unicode-note", "--json"))
         if shown["title"] != "认证 memory":
             raise RuntimeError("Installed CLI lost Unicode record content")
-        results = json.loads(run("search", "认证", "--json"))
-        if results["results"][0]["id"] != "unicode-note":
-            raise RuntimeError("Installed CLI could not retrieve Unicode record")
+        results = json.loads(run("search", "认证", "--budget", "300", "--json"))
+        if results["results"][0]["id"] != "unicode-note" or "event_id" not in results:
+            raise RuntimeError("Installed CLI could not retrieve Unicode record with budget")
+        run("anchor", "unicode-note", "--add", "src/auth.py")
+        ctx = json.loads(run("context", "--files", "src/auth.py", "--json"))
+        if ctx["results"][0]["id"] != "unicode-note" or "anchor" not in ctx["results"][0]["match_reasons"]:
+            raise RuntimeError("Installed CLI context retrieval did not match anchor")
+        sec = json.loads(run("show", "unicode-note", "--section", "Knowledge", "--budget", "120", "--json"))
+        if not sec.get("partial") or sec["id"] != "unicode-note":
+            raise RuntimeError("Installed CLI section read with budget failed")
+        eval_file = archive / "eval" / "queries.jsonl"
+        eval_file.parent.mkdir(parents=True, exist_ok=True)
+        eval_file.write_text('{"q":"认证","expect":["unicode-note"]}\n', encoding="utf-8")
+        run("eval", "--save", "base")
+        saved_eval = json.loads((archive / "eval" / "runs" / "base.json").read_text(encoding="utf-8"))
+        if "corpus_sha256" not in saved_eval or "ranker_sha256" not in saved_eval:
+            raise RuntimeError("Installed CLI eval did not save corpus/ranker provenance")
+        if "fixed-input" not in run("eval", "--against", "base"):
+            raise RuntimeError("Installed CLI eval comparison did not classify fixed-input")
+        fb = json.loads(run("feedback", results["event_id"], "--label", "missed",
+                            "--judge", "human", "--json"))
+        if fb["label"] != "missed":
+            raise RuntimeError("Installed CLI feedback failed")
+        if json.loads(run("feedback-summary", "--json"))["judgments"] != 1:
+            raise RuntimeError("Installed CLI feedback-summary count mismatch")
+        before_eval = eval_file.read_bytes()
+        prop = json.loads(run("feedback-propose", "--json"))
+        if prop["mutated"] or prop["count"] != 1 or not prop["proposals"][0]["human_confirmed"]:
+            raise RuntimeError("Installed CLI feedback-propose failed")
+        if eval_file.read_bytes() != before_eval:
+            raise RuntimeError("Installed CLI feedback-propose unexpectedly mutated eval set")
+        exported_fb = base / "metrics-feedback.json"
+        run("metrics", "--export", str(exported_fb))
+        fb_bundle_text = exported_fb.read_text(encoding="utf-8")
+        fb_bundle = json.loads(fb_bundle_text)
+        if fb_bundle["latest"]["feedback"]["judgments"] != 1 or results["event_id"] in fb_bundle_text:
+            raise RuntimeError("Installed metrics feedback export invalid or leaked event_id")
         text = (archive / note["path"]).read_text(encoding="utf-8")
         if "## Obsidian graph" not in text:
             raise RuntimeError("Installed CLI did not generate native graph links")
@@ -104,7 +138,8 @@ def main() -> int:
                 ]):
             raise RuntimeError("Installed wheel exported incorrect metrics window or coverage")
         print("Installed wheel passed offline guide, create/find/retire, native console, "
-              "Unicode, Obsidian, and metrics window and provenance checks.")
+              "Unicode, Obsidian, anchors/context/sections, eval provenance, budgets, "
+              "feedback/propose, and metrics window/provenance checks.")
     return 0
 
 

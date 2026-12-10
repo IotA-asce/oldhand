@@ -59,6 +59,7 @@ from .indexing import rebuild
 from .feedback import (
     feedback_path,
     feedback_summary_cmd,
+    propose_eval_cases,
     record_feedback,
     summarize_feedback,
 )
@@ -521,6 +522,21 @@ def main() -> int:
     p_feedback_summary.add_argument("--json", dest="json_output", action="store_true",
                                     help="emit one machine-readable JSON document")
 
+    p_feedback_propose = sub.add_parser(
+        "feedback-propose",
+        help="draft reviewable eval cases from missed feedback (read-only)",
+    )
+    p_feedback_propose.add_argument(
+        "--split", default="regression", choices=("regression", "holdout"),
+        help="target split for review drafts (default: regression)",
+    )
+    p_feedback_propose.add_argument(
+        "--judge", default=None, choices=sorted(FEEDBACK_JUDGES),
+        help="filter missed judgments by judge type",
+    )
+    p_feedback_propose.add_argument("--json", dest="json_output", action="store_true",
+                                    help="emit one machine-readable JSON document")
+
     p_run_start = sub.add_parser("run-start", help="start a structured discovery run")
     p_run_start.add_argument("--id")
     p_run_start.add_argument("--task", required=True)
@@ -730,6 +746,10 @@ def _dispatch(args, root: Path) -> int:
         )
     if args.command == "feedback-summary":
         return feedback_summary_cmd(root, args.json_output)
+    if args.command == "feedback-propose":
+        return propose_eval_cases(
+            root, split=args.split, judge=args.judge, json_output=args.json_output,
+        )
     if args.command == "run-start":
         return experience.start_run(
             root, args.task, args.evaluator, args.policy, args.goal, args.workers,

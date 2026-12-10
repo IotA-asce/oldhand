@@ -29,6 +29,7 @@ oldhand search "query"
 oldhand search --history "query"
 oldhand search "query" --collection <name> --scope <scope> --type <type> --topic <topic> --status <status> --importance <level> --limit N [--expand] [--budget N] [--json]
 oldhand show <id> [--section HEADING] [--budget N] [--json]
+oldhand context (--files <path>... | --git-diff) [--limit N] [--collection <name>] [--expand] [--json]
 oldhand backlinks <id> [--json]
 oldhand list [--history] [--type <type>] [--topic <topic>] [--status <status>] [--importance <level>] [--collection <name>] [--limit N] [--json]
 oldhand topics [--collection <name>] [--limit N] [--json]
@@ -43,6 +44,7 @@ oldhand supersede <old-id> --by <replacement-id>
 oldhand status <id> <current|resolved|deprecated|historical>
 oldhand rename <old-id> <new-id>
 oldhand topic <id> (--add <topic> | --remove <topic>)
+oldhand anchor <id> (--add <path> | --remove <path>)
 oldhand classify <id> [--importance ...] [--scope ...] [--risk ...] [--durability ...] [--evidence ...]
 oldhand compact --into <target-id> <source-id>... [--dry-run] [--json]
 oldhand run-start --task <text> --evaluator <name> [--id <id>] [--policy <name>] [--goal maximize|minimize] [--workers N] [--workspace-ref <ref>] [--json]
@@ -61,6 +63,7 @@ oldhand conflicts
 oldhand eval [--save <name>] [--against <name>]
 oldhand feedback <event-id|latest> --label <useful|irrelevant|stale|missed|absent> [--sufficiency <summary_sufficient|full_read_needed|unknown>] [--changed-task <yes|no|unknown>] [--judge <human|agent|unknown>] [--json]
 oldhand feedback-summary [--json]
+oldhand feedback-propose [--split regression|holdout] [--judge human|agent|unknown] [--json]
 oldhand metrics [--full] [--export <path>] [--since YYYY-MM-DD --until YYYY-MM-DD]
 oldhand obsidian
 ```
@@ -655,8 +658,11 @@ sufficiency (`summary_sufficient`, `full_read_needed`, `unknown`),
 `unknown`) to a logged retrieval event (or `latest`). Feedback rows are stored
 durably at `feedback/events.jsonl` outside `.oldhand/`, with latest-wins
 correction semantics per `(event_id, judge)`. `oldhand feedback-summary`
-reports aggregate counts and rates; `oldhand metrics` exports content-free
-feedback aggregates without any event IDs, query strings, or free text.
+reports aggregate counts and rates; `oldhand feedback-propose` generates
+read-only draft cases for `eval/queries.jsonl` (or `--split holdout`) from
+`missed` feedback judgments without mutating any eval file; `oldhand metrics`
+exports content-free feedback aggregates without any event IDs, query strings,
+or free text.
 
 `stats` warns when more than 10% of the archive is marked `critical`. That is
 the measured point where the label stops discriminating; see the budget rule

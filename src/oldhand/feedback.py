@@ -112,12 +112,12 @@ def record_feedback(
     return 0
 
 
-def summarize_feedback(
+def _load_feedback_records(
     root: Path,
     *,
     date_range: tuple[date, date] | None = None,
-) -> dict[str, Any]:
-    """Summarize durable local feedback with latest-wins semantics per (event_id, judge)."""
+) -> tuple[bool, int, list[dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+    """Load valid feedback rows and apply latest-wins deduplication per (event_id, judge)."""
     path = feedback_path(root)
     log_available = path.exists()
     malformed_events = 0
@@ -171,6 +171,19 @@ def summarize_feedback(
     effective: dict[tuple[str, str], dict[str, Any]] = {}
     for row in raw_rows:
         effective[(str(row["event_id"]), str(row["judge"]))] = row
+
+    return log_available, malformed_events, raw_rows, effective
+
+
+def summarize_feedback(
+    root: Path,
+    *,
+    date_range: tuple[date, date] | None = None,
+) -> dict[str, Any]:
+    """Summarize durable local feedback with latest-wins semantics per (event_id, judge)."""
+    log_available, malformed_events, raw_rows, effective = _load_feedback_records(
+        root, date_range=date_range,
+    )
 
     by_label: dict[str, int] = {}
     by_sufficiency: dict[str, int] = {}
@@ -235,4 +248,166 @@ def feedback_summary_cmd(root: Path, json_output: bool = False) -> int:
         )
     if summary["by_judge"]:
         print("by judge: " + ", ".join(f"{k}={v}" for k, v in sorted(summary["by_judge"].items())))
+    return 0
+
+
+def _load_retrieval_events_by_id(root: Path) -> dict[str, dict[str, Any]]:
+    """Index logged retrieval events by `event_id`, failing open if absent or corrupt."""
+    log = root / ".oldhand" / "retrieval.jsonl"
+    if not log.exists():
+        return {}
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {}
+    by_id: dict[str, dict[str, Any]] = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        eid = rec.get("event_id")
+        if isinstance(eid, str) and eid and rec.get("action") in ("search", "show"):
+            by_id[eid] = rec
+    return by_id
+
+
+def _existing_eval_queries(root: Path, split: str) -> set[str]:
+    """Return normalized existing queries from `eval/queries.jsonl` or `eval/holdout.jsonl`."""
+    filename = "queries.jsonl" if split == "regression" else "holdout.jsonl"
+    path = root / "eval" / filename
+    if not path.exists():
+        return set()
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return set()
+    out: set[str] = set()
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("q"), str):
+            q_norm = obj["q"].strip().lower()
+            if q_norm:
+                out.add(q_norm)
+    return out
+
+
+def propose_eval_cases(
+    root: Path,
+    *,
+    split: str = "regression",
+    judge: str | None = None,
+    json_output: bool = False,
+) -> int:
+    """Emit read-only draft eval cases from `'missed'` feedback judgments.
+
+    Never modifies `eval/queries.jsonl` or `eval/holdout.jsonl`; proposed cases
+    require explicit review and concrete expected record IDs before being added.
+    """
+    if split not in ("regression", "holdout"):
+        print(f"Invalid split: {split}", file=sys.stderr)
+        return 2
+    if judge is not None and judge not in FEEDBACK_JUDGES:
+        print(f"Invalid feedback judge: {judge}", file=sys.stderr)
+        return 2
+
+    _, _, _, effective = _load_feedback_records(root)
+    missed_rows = [
+        row for row in effective.values()
+        if row["label"] == "missed" and (judge is None or row["judge"] == judge)
+    ]
+    missed_rows.sort(key=lambda r: (str(r["at"]), str(r["event_id"]), str(r["judge"])))
+
+    by_id = _load_retrieval_events_by_id(root)
+    existing_regression = _existing_eval_queries(root, "regression")
+    existing_holdout = _existing_eval_queries(root, "holdout")
+    target_file = "eval/queries.jsonl" if split == "regression" else "eval/holdout.jsonl"
+
+    proposals: list[dict[str, Any]] = []
+    unresolved: list[dict[str, str]] = []
+    for row in missed_rows:
+        eid = str(row["event_id"])
+        retrieval = by_id.get(eid)
+        query_raw = retrieval.get("query") if retrieval is not None else None
+        if (
+            retrieval is None
+            or retrieval.get("action") != "search"
+            or not isinstance(query_raw, str)
+            or not query_raw.strip()
+        ):
+            unresolved.append({
+                "event_id": eid,
+                "judge": str(row["judge"]),
+                "reason": "retrieval_event_unavailable_or_not_search",
+            })
+            continue
+        query_text = query_raw.strip()
+        q_norm = query_text.lower()
+        proposals.append({
+            "event_id": eid,
+            "at": str(row["at"]),
+            "judge": str(row["judge"]),
+            "human_confirmed": row["judge"] == "human",
+            "query": query_text,
+            "returned_ids": list(retrieval.get("returned") or []),
+            "already_in_eval": q_norm in existing_regression,
+            "already_in_holdout": q_norm in existing_holdout,
+            "split": split,
+            "target_file": target_file,
+            "draft_row": {"q": query_text, "expect": ["<expected-record-id>"]},
+        })
+
+    if json_output:
+        print(json.dumps({
+            "split": split,
+            "target_file": target_file,
+            "judge_filter": judge,
+            "mutated": False,
+            "count": len(proposals),
+            "proposals": proposals,
+            "unresolved": unresolved,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if not proposals and not unresolved:
+        print(f"No 'missed' feedback judgments available to propose for {target_file}.")
+        return 0
+
+    print(
+        f"Proposed {len(proposals)} draft eval case(s) for {target_file} "
+        "(read-only; nothing written):"
+    )
+    for idx, item in enumerate(proposals, 1):
+        confirm_tag = (
+            "[HUMAN CONFIRMED]"
+            if item["human_confirmed"]
+            else f"[NEEDS HUMAN REVIEW: judge={item['judge']}]"
+        )
+        print(f"{idx}. {confirm_tag} {item['query']}")
+        returned = ", ".join(item["returned_ids"]) or "none"
+        print(f"   event_id: {item['event_id']}   returned: {returned}")
+        flags = []
+        if item["already_in_eval"]:
+            flags.append("already in eval/queries.jsonl")
+        if item["already_in_holdout"]:
+            flags.append("already in eval/holdout.jsonl")
+        if flags:
+            print(f"   note: {'; '.join(flags)}")
+        print(f"   draft: {json.dumps(item['draft_row'], ensure_ascii=False)}")
+    if unresolved:
+        print()
+        print(
+            f"Unresolved 'missed' judgment(s): {len(unresolved)} "
+            "(matching search event missing from .oldhand/retrieval.jsonl)"
+        )
     return 0

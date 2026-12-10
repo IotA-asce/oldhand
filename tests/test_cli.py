@@ -2366,6 +2366,114 @@ class LoreTests(unittest.TestCase):
         for secret in ("secret_id_marker", "secret-topic", "confidential payment", eid, str(self.root)):
             self.assertNotIn(secret, exported_text)
 
+    def test_feedback_propose_drafts_missed_cases_without_mutating_eval(self):
+        import re
+
+        self._write_note(
+            "gateway_retry",
+            title="Gateway Retry Note",
+            summary="Retry idempotent gateway calls with jittered backoff.",
+        )
+        oldhand.rebuild(self.root, quiet=True)
+
+        # Two searches to attach feedback against
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(
+            oldhand.search(self.root, "gateway timeout", False, 5, None, None, json_output=True),
+            0,
+        )
+        ev1 = json.loads(self.output.getvalue())["event_id"]
+
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(
+            oldhand.search(self.root, "backoff policy", False, 5, None, None, json_output=True),
+            0,
+        )
+        ev2 = json.loads(self.output.getvalue())["event_id"]
+
+        # Latest-wins correction on ev1 (useful -> missed), plus agent missed on ev2
+        self.assertEqual(oldhand.record_feedback(self.root, ev1, "useful", judge="human"), 0)
+        self.assertEqual(oldhand.record_feedback(self.root, ev1, "missed", judge="human"), 0)
+        self.assertEqual(oldhand.record_feedback(self.root, ev2, "missed", judge="agent"), 0)
+
+        # Also add an orphan 'missed' feedback row whose event_id is missing from retrieval log
+        fb_file = oldhand.feedback_path(self.root)
+        with fb_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "schema": 1,
+                "at": "2026-12-01T10:00:00+00:00",
+                "event_id": "ev-orphan000000",
+                "action": "search",
+                "label": "missed",
+                "sufficiency": "unknown",
+                "changed_task": "unknown",
+                "judge": "human",
+            }) + "\n")
+
+        # Read-only proposal generation must not create eval files
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(
+            oldhand.propose_eval_cases(self.root, split="regression", json_output=True),
+            0,
+        )
+        payload = json.loads(self.output.getvalue())
+        self.assertFalse(payload["mutated"])
+        self.assertEqual(payload["target_file"], "eval/queries.jsonl")
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(len(payload["unresolved"]), 1)
+        self.assertEqual(payload["unresolved"][0]["event_id"], "ev-orphan000000")
+        by_eid = {item["event_id"]: item for item in payload["proposals"]}
+        self.assertTrue(by_eid[ev1]["human_confirmed"])
+        self.assertFalse(by_eid[ev2]["human_confirmed"])
+        self.assertFalse(by_eid[ev1]["already_in_eval"])
+        self.assertFalse((self.root / "eval" / "queries.jsonl").exists())
+        self.assertFalse((self.root / "eval" / "holdout.jsonl").exists())
+
+        # Filter by judge=human and split=holdout; flag query already present in holdout
+        holdout_path = self.root / "eval" / "holdout.jsonl"
+        holdout_path.parent.mkdir(parents=True, exist_ok=True)
+        holdout_content = '{"q":"gateway timeout","expect":["gateway_retry"]}\n'
+        holdout_path.write_text(holdout_content, encoding="utf-8")
+
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(
+            oldhand.propose_eval_cases(
+                self.root, split="holdout", judge="human", json_output=True,
+            ),
+            0,
+        )
+        filtered = json.loads(self.output.getvalue())
+        self.assertEqual(filtered["target_file"], "eval/holdout.jsonl")
+        self.assertEqual(filtered["count"], 1)
+        self.assertTrue(filtered["proposals"][0]["already_in_holdout"])
+        self.assertEqual(holdout_path.read_text(encoding="utf-8"), holdout_content)
+
+        # Smoke-check text output does not crash
+        self.output.seek(0)
+        self.output.truncate()
+        self.assertEqual(oldhand.propose_eval_cases(self.root, json_output=False), 0)
+        text_out = self.output.getvalue()
+        self.assertIn("read-only; nothing written", text_out)
+        self.assertIn("[HUMAN CONFIRMED]", text_out)
+        self.assertIn("[NEEDS HUMAN REVIEW: judge=agent]", text_out)
+
+    def test_cli_spec_lists_all_subcommands(self):
+        import re
+
+        repo_root = Path(__file__).resolve().parents[1]
+        cli_src = (repo_root / "src" / "oldhand" / "cli.py").read_text(encoding="utf-8")
+        spec_src = (repo_root / "docs" / "CLI_SPEC.md").read_text(encoding="utf-8")
+        commands = sorted(set(re.findall(r'sub\.add_parser\(\s*"([a-z0-9-]+)"', cli_src)))
+        match = re.search(r"## Implemented commands\s*```bash\n(.*?)```", spec_src, re.S)
+        self.assertIsNotNone(match)
+        listed_block = match.group(1)
+        missing = [cmd for cmd in commands if f"oldhand {cmd}" not in listed_block]
+        self.assertEqual(missing, [], f"Commands missing from docs/CLI_SPEC.md: {missing}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,10 +22,10 @@ released versions.
   15-minute `from_event_id` search-to-show attribution, plus output-volume
   accounting in `oldhand usage` and `oldhand metrics` (keeping legacy events
   explicitly marked unknown).
-- Durable local usefulness feedback (`oldhand feedback` and
-  `oldhand feedback-summary`) stored under `feedback/events.jsonl` outside
-  `.oldhand/` with latest-wins correction semantics and privacy-audited
-  aggregate export in `oldhand metrics`.
+- Durable local usefulness feedback (`oldhand feedback`,
+  `oldhand feedback-summary`, and read-only `oldhand feedback-propose`) stored
+  under `feedback/events.jsonl` outside `.oldhand/` with latest-wins correction
+  semantics and privacy-audited aggregate export in `oldhand metrics`.
 - Structured relative code anchors (`anchors:` frontmatter, `new --anchors`,
   `oldhand anchor --add/--remove`) with missing-file and git-commit drift
   checks in `doctor` and `conflicts`.

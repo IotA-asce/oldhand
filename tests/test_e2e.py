@@ -762,6 +762,123 @@ class CoreCliTests(E2ETestCase):
         self.assertEqual(exp_payload["latest"]["feedback"]["judgments"], 1)
         self.assertNotIn("gateway_rule", export_path.read_text(encoding="utf-8"))
 
+    def test_legacy_060b3_archive_upgrade_compatibility(self):
+        self.record("legacy_rule")
+        # Construct legacy 0.6.0b3 index layout (no entry_anchors table, no tokenizer meta)
+        db_file = self.archive / ".oldhand" / "oldhand.db"
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(db_file)
+        try:
+            con.executescript(
+                """
+                CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE collections (id INTEGER PRIMARY KEY, name TEXT, root_path TEXT, kind TEXT);
+                CREATE TABLE entries (
+                    id TEXT PRIMARY KEY, collection_id INTEGER, path TEXT, title TEXT,
+                    entry_type TEXT, status TEXT, importance TEXT, scope TEXT, risk TEXT,
+                    durability TEXT, evidence TEXT, created_at TEXT, updated_at TEXT,
+                    token_estimate INTEGER, summary TEXT, body TEXT, content_hash TEXT,
+                    expires_at TEXT
+                );
+                CREATE TABLE topics (id INTEGER PRIMARY KEY, collection_id INTEGER, topic_key TEXT, display_name TEXT);
+                CREATE TABLE entry_topics (entry_id TEXT, topic_id INTEGER);
+                CREATE TABLE relations (source_entry_id TEXT, relation_type TEXT, target_entry_id TEXT);
+                CREATE VIRTUAL TABLE entry_fts USING fts5(entry_id UNINDEXED, title, summary, body, topics);
+                INSERT INTO index_meta (key, value) VALUES ('schema', '1'), ('oldhand_version', '0.6.0b3'), ('fingerprint', 'stale');
+                """
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        # Legacy retrieval log (no event_id or output_tokens)
+        retrieval_log = self.archive / ".oldhand" / "retrieval.jsonl"
+        retrieval_log.write_text(
+            json.dumps({
+                "at": "2026-11-15T09:30:00+00:00",
+                "action": "search",
+                "query": "gateway retries",
+                "returned": ["legacy_rule"],
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        # Legacy schema-1 daily metrics row using pre-rename `lore_version`
+        metrics_dir = self.archive / "metrics"
+        metrics_dir.mkdir(exist_ok=True)
+        legacy_snap = {
+            "lore_version": "0.4.3",
+            "schema": 1,
+            "captured_at": "2026-11-15T10:00:00+00:00",
+            "python": "3.12.0",
+            "platform": "Linux",
+            "archive": {
+                "records": 1, "collections": 1, "collection_sizes": [1],
+                "index_rows": 1, "index_rows_per_record": 1.0, "relations": 0,
+                "topics": 1, "invalid_records": 0, "record_tokens": {"min": 20, "p50": 20, "p90": 20, "max": 20},
+                "total_tokens": 20, "summary_chars": {"min": 20, "p50": 20, "p90": 20, "max": 20},
+                "thin_summaries": 0, "distribution": {},
+            },
+            "retrieval": {
+                "searches": 1, "shows": 0, "active_days": 1, "searches_per_active_day": 1.0,
+                "zero_result_rate": 0.0, "distinct_records_returned": 1, "coverage": 1.0,
+                "open_rate": 0.0,
+            },
+        }
+        (metrics_dir / "daily.jsonl").write_text(json.dumps(legacy_snap) + "\n", encoding="utf-8")
+
+        # Legacy eval run without eval_set_sha256, corpus_sha256, or ranker_sha256
+        eval_dir = self.archive / "eval"
+        runs_dir = eval_dir / "runs"
+        runs_dir.mkdir(parents=True)
+        (eval_dir / "queries.jsonl").write_text(
+            '{"q":"gateway retries","expect":["legacy_rule"]}\n',
+            encoding="utf-8",
+        )
+        (runs_dir / "legacy.json").write_text(json.dumps({
+            "saved_at": "2026-11-15T10:00:00+00:00",
+            "scores": {"recall@1": 1.0, "recall@3": 1.0, "recall@5": 1.0, "mrr": 1.0},
+            "results": [{"q": "gateway retries", "expect": ["legacy_rule"], "rank": 1}],
+        }), encoding="utf-8")
+
+        self.assertEqual(self.oldhand("validate", "--json").returncode, 0)
+
+        # Auto-rebuilds missing entry_anchors/tokenizer and budgets output cleanly
+        sr = self.oldhand("search", "gateway retries", "--budget", "300", "--json")
+        self.assertEqual(sr.returncode, 0, sr.stderr)
+        sr_payload = json.loads(sr.stdout)
+        self.assertEqual([r["id"] for r in sr_payload["results"]], ["legacy_rule"])
+
+        sh = self.oldhand("show", "legacy_rule", "--section", "Knowledge", "--json")
+        self.assertEqual(sh.returncode, 0, sh.stderr)
+        self.assertTrue(json.loads(sh.stdout)["partial"])
+
+        ev = self.oldhand("eval", "--against", "legacy")
+        self.assertEqual(ev.returncode, 0, ev.stderr)
+        self.assertIn("legacy baseline", ev.stdout)
+        self.assertIn("provenance is unknown", ev.stderr.lower())
+
+        fb = self.oldhand("feedback", sr_payload["event_id"], "--label", "missed", "--judge", "human", "--json")
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        prop = self.oldhand("feedback-propose", "--json")
+        self.assertEqual(prop.returncode, 0, prop.stderr)
+        prop_payload = json.loads(prop.stdout)
+        self.assertFalse(prop_payload["mutated"])
+        self.assertTrue(prop_payload["proposals"][0]["already_in_eval"])
+
+        us = self.oldhand("usage")
+        self.assertEqual(us.returncode, 0, us.stderr)
+        self.assertIn("1 legacy event(s)", us.stdout)
+
+        export_path = self.archive / "upgraded_metrics.json"
+        mt = self.oldhand("metrics", "--export", str(export_path))
+        self.assertEqual(mt.returncode, 0, mt.stderr)
+        exported = json.loads(export_path.read_text(encoding="utf-8"))
+        self.assertEqual(exported["history"][0]["lore_version"], "0.4.3")
+        self.assertEqual(exported["latest"]["retrieval"]["events_without_output_tokens"], 1)
+        self.assertEqual(exported["latest"]["feedback"]["judgments"], 1)
+        self.assertNotIn("legacy_rule", export_path.read_text(encoding="utf-8"))
+
 
 @unittest.skipUnless(os.name == "nt", "Native Windows command launcher integration")
 class WindowsLauncherTests(E2ETestCase):
