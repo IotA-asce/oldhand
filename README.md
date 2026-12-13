@@ -72,13 +72,13 @@ python3 -B docs/make_demo_svg.py    # redraw the image from its output
 ## Install
 
 ```bash
-pipx install oldhand==0.7.0b1      # or: pip install --upgrade --pre oldhand
+pipx install oldhand==0.8.0b1      # or: pip install --upgrade --pre oldhand
 oldhand init ~/knowledge
 export OLDHAND_ROOT=~/knowledge
 ```
 
-> This is a **beta** (`0.7.0b1`), so `pip` needs `--pre` unless you pin the
-> version. It has had no external users yet.
+> This is a **beta** (`0.8.0b1`), so `pip` needs `--pre` unless you pin the
+> version.
 
 Python 3.10+ on Windows, macOS, and Linux. No account, server, API key, model,
 or network connection for core use. See
@@ -87,13 +87,14 @@ or network connection for core use. See
 Point your agent at the archive, then make the first memory:
 
 ```bash
-oldhand setup claude          # also: codex, cursor, opencode
+oldhand setup claude          # also: antigravity, codex, cursor, opencode (add --active for hooks + AutoDream)
 
 oldhand new \
   --id config-replacement-semantics \
   --title "Config files replace instead of merge" \
   --type constraint \
   --importance high \
+  --anchors "src/config_loader.py" \
   --topics "configuration,deployment"
 
 oldhand search "why did one new setting remove the old ones"
@@ -146,16 +147,14 @@ fast to search.
 
 ```bash
 oldhand search "gateway retries"
-oldhand search "gateway retries" --type decision --importance high
-oldhand search "old authentication" --status superseded
-oldhand search "gateway retries" --topic "API Gateway" --json
-oldhand show gateway-retry-policy --json
+oldhand search '"exact error phrase" RETRY_LIMIT' --budget 400 --expand
+oldhand search "gateway retries" --type decision --importance high --json
+oldhand context --git-diff                     # or: --files src/gateway.py
+oldhand show gateway-retry-policy --section "Knowledge > Timeout bounds" --budget 300
 oldhand backlinks gateway-retry-policy
 ```
 
-Search returns summaries first so an agent can decide what deserves context.
-Type, topic, collection, status, and importance filters run before ranking.
-`backlinks` exposes typed incoming and outgoing relations.
+Search returns ranked summaries first (with exact-phrase, identifier, and optional graph expansion) and accepts `--budget N` so an agent stays within an explicit output budget. `oldhand context` surfaces records anchored or relevant to touched files, `show --section` extracts individual subtrees without loading an entire long note, and `backlinks` exposes typed incoming and outgoing relations. Type, topic, collection, status, and importance filters run before ranking.
 
 ### Write for the future question
 
@@ -168,19 +167,25 @@ oldhand new \
   --risk critical \
   --durability invariant \
   --evidence verified \
+  --anchors "src/producer.py" \
+  --expires-at "2027-06-01" \
   --topics "kafka,partitioning"
 
 oldhand new --title "Preview me" --type lesson --importance normal --dry-run
 ```
 
 The summary is the primary retrieval surface. Name the surprise, the consequence,
-and the action. Do not write a diary entry. The measured guidance lives in
+and the action. Do not write a diary entry. Optional `anchors:` bind a record to
+specific files for proactive `context` lookup and git-drift detection; optional
+`expires_at:` hides expired temporary notes from default search without deleting
+history. The measured guidance lives in
 [WRITING_RECORDS.md](https://github.com/IotA-asce/oldhand/blob/main/WRITING_RECORDS.md).
 
 ### Keep truth alive
 
 ```bash
 oldhand topic producer-partition-key --add reliability
+oldhand anchor producer-partition-key --add src/partitioner.py
 oldhand classify producer-partition-key --importance high --evidence verified
 oldhand rename producer-partition-key kafka-producer-partition-key
 oldhand relate checkout-timeout caused_by gateway-retry-policy
@@ -188,11 +193,18 @@ oldhand supersede old-cache-model --by current-cache-model
 
 oldhand compact --into current-auth-model \
   old-auth-model legacy-auth-notes --dry-run --json
+
+oldhand feedback latest --label useful --judge human
+oldhand feedback-propose --split regression
 ```
 
 Compaction never invents a synthesis. Prepare the target record first; Oldhand then
 retires the sources and adds reverse `supersedes` edges atomically. Old truth is
-not deleted—it becomes history.
+not deleted—it becomes history. You can also record retrieval usefulness with
+`oldhand feedback` (`useful`, `irrelevant`, `stale`, `missed`, `absent`), turn
+confirmed misses into read-only draft cases via `feedback-propose`, and track
+corpus/ranker provenance and abstention checks (`"expect": []`) with
+`oldhand eval --save` and `--against`.
 
 ### Explore memory in Obsidian
 
@@ -213,6 +225,49 @@ generated navigation is excluded from retrieval text.
 
 Native record links are included in `0.6.0b2` and later. See the [Obsidian guide](https://github.com/IotA-asce/oldhand/blob/main/docs/OBSIDIAN.md) for setup,
 ownership, and graph limitations.
+
+## Active operation and AutoDream
+
+Passive archives degrade when agents forget to search, topics proliferate, or
+temporary notes stay `current` forever. Starting in `0.8.0b1`, Oldhand can run
+as an active harness companion—keeping all hook and triage logic fast,
+deterministic, and zero-LLM inside the `oldhand` binary itself.
+
+### Active hooks during sessions
+
+`oldhand hook <session-start|post-tool|stop>` integrates directly with coding
+agent lifecycle hooks without writing to retrieval metrics:
+
+- **`session-start`** injects a token-bounded (`--budget N`) brief matching your
+  dirty `git diff` anchors plus critical invariants and any pending AutoDream
+  queue (`--harness claude|antigravity|generic`).
+- **`post-tool`** quietly records repo-relative file touches and tool errors into
+  gitignored `.oldhand/sessions.jsonl` while ignoring outside paths and `.oldhand/`.
+- **`stop`** logs turn completion and checks the AutoDream trigger gate, honoring
+  Claude Code's `stop_hook_active` guard so turns never loop.
+
+### Offline AutoDream consolidation
+
+`oldhand dream` runs a lock-guarded consolidation sweep under `.oldhand/dream/`:
+
+- Enforces cooldown, new-signal, and pending-backlog gates (`--if-due`, or
+  `--force` to run immediately).
+- Sweeps nine detectors: expired records, stale `temporary` notes, singleton
+  topic-sprawl merge candidates, drifted code anchors, conflict/polarity hints,
+  `compact` near-duplicates, thin summaries, unindexed missed-search evals, and
+  repeated session friction or unanchored file hotspots.
+- Writes `latest-dossier.json` / `latest-dossier.md` and stages reviewable
+  proposals. Safe deterministic housekeeping (`retire_expired`, `topic_merge`)
+  can apply automatically with `--auto-apply`; semantic rewrites stay gated for
+  human or agent review via `/oldhand-dream`.
+
+```bash
+oldhand setup claude --active --apply     # wires rules, hooks, and /oldhand-dream
+oldhand dream                             # run consolidation & stage proposals
+oldhand dream-status                      # inspect gate & pending queue
+oldhand dream-apply <proposal-id>         # apply deterministic fix (--mark-done for semantic)
+oldhand dream-reject <proposal-id> --reason "keep separate"
+```
 
 ## Proof, not vibes
 
@@ -283,17 +338,31 @@ only four times in 29 flags; automatic “cleanup” would have damaged the arch
 ## Integrations
 
 ```bash
-oldhand setup claude      # also: codex, cursor, opencode
+oldhand setup claude          # also: antigravity, codex, cursor, opencode
+oldhand setup claude --active --apply
 ```
 
-`setup` prints the exact change it would make and writes nothing without
-`--apply`. It only ever adds a small, marked instruction block telling the
-agent to search before non-trivial work. It never creates hooks, MCP
-settings, credentials, or user-level files, and `--undo` removes only content
-it owns.
+By default, `setup` prints an exact diff and writes nothing without `--apply`.
+It adds only a small, marked instruction block telling the agent to search
+before non-trivial work, never touching hooks or MCP settings, and `--undo
+--apply` removes only content Oldhand owns.
+
+Passing `--active --apply` opts in to project-scoped active operation:
+
+- **`claude`** creates `.claude/rules/oldhand.md`, merges lifecycle hooks into
+  `.claude/settings.json` while preserving user hooks/permissions, and installs
+  `.claude/commands/oldhand-dream.md`.
+- **`antigravity`** creates `.agents/rules/oldhand.md`, merges `oldhand-active`
+  into `.agents/hooks.json` while preserving existing hook groups, and installs
+  `.agents/skills/oldhand-dream/SKILL.md`.
+- **`cursor`** creates `.cursor/rules/oldhand.mdc` and `.cursor/rules/oldhand-dream.mdc`
+  (printing a reminder to trigger `oldhand dream` directly since Cursor hooks
+  are not auto-installed).
+- **`codex` / `opencode`** update an existing root `AGENTS.md` with active and
+  AutoDream guidance cleanly (`--undo --apply` removes only Oldhand's block).
 
 Any harness that can run a shell command can use Oldhand without a plugin:
-`oldhand search "..."` is the whole interface.
+`oldhand search "..."` and `oldhand context --git-diff` are the core interface.
 
 ## Two kinds of memory
 
@@ -307,9 +376,13 @@ workspace/
 │   └── lessons/
 ├── experience/runs/         immutable discovery trees
 │   └── planner-v1.json
-└── .oldhand/                   disposable local machinery
+├── feedback/                durable retrieval usefulness judgments
+│   └── events.jsonl
+└── .oldhand/                disposable local machinery
     ├── oldhand.db
-    └── retrieval.jsonl
+    ├── retrieval.jsonl
+    ├── sessions.jsonl
+    └── dream/
 ```
 
 **Durable memory** is the compact, reviewed truth future work should retrieve.
@@ -400,15 +473,16 @@ and skipped so one bad note cannot take retrieval offline.
 
 | Intent | Commands |
 |---|---|
-| Begin and verify | `init`, `validate`, `rebuild`, `selftest` |
+| Begin and wire | `init`, `guide`, `setup`, `validate`, `rebuild`, `selftest` |
 | Discover | `collections`, `topics`, `list`, `stats` |
-| Retrieve | `search`, `show`, `backlinks` |
-| Create and classify | `new`, `topic`, `classify`, `rename` |
+| Retrieve | `search`, `show`, `context`, `backlinks` |
+| Create and classify | `new`, `topic`, `anchor`, `classify`, `rename` |
 | Connect and retire | `relate`, `unrelate`, `status`, `supersede`, `compact` |
+| Active & AutoDream | `hook`, `dream`, `dream-status`, `dream-apply`, `dream-reject` |
 | Record experience | `run-start`, `attempt-add`, `attempt-evaluate`, `run-finish` |
 | Inspect and replay | `runs`, `run-show`, `run-validate`, `replay`, `policy-compare` |
 | Reuse experience | `explore-context`, `run-distill` |
-| Diagnose and measure | `doctor`, `conflicts`, `usage`, `eval`, `metrics`, `obsidian` |
+| Diagnose and feedback | `doctor`, `conflicts`, `usage`, `eval`, `feedback`, `feedback-summary`, `feedback-propose`, `metrics`, `obsidian` |
 
 Most agent-facing reads and writes support `--json`; previewable mutations
 support `--dry-run`. The complete contract is in
@@ -429,8 +503,10 @@ risk: high
 durability: long_lived
 evidence: verified
 topics: [configuration, deployment]
+anchors: [src/config_loader.py]
 created_at: 2026-09-18T10:00:00+05:30
 updated_at: 2026-09-18T10:00:00+05:30
+expires_at: null
 relations:
   depends_on: [deployment-loader]
 ---
@@ -517,15 +593,24 @@ anything outside the disclosure allowlist. The exact contract is in
 MIT licensed. Local by design. Made for the next mind that opens the repo.
 
 </div>
+
 ## Repository map
 
 ```text
 .
 ├── memory/                    example canonical archive
 ├── experience/runs/           replayable discovery trees
-├── src/oldhand/cli.py         CLI, retrieval, and curation engine
-├── src/oldhand/experience.py   experience schema and replay logic
-├── src/oldhand/schema.sql      disposable SQLite schema
+├── src/oldhand/
+│   ├── active.py              active lifecycle hook handlers
+│   ├── analysis.py            conflicts, health, and privacy-audited metrics
+│   ├── cli.py                 CLI dispatch and public surface
+│   ├── dream.py               AutoDream consolidation and proposal engine
+│   ├── experience.py          experience schema and replay logic
+│   ├── feedback.py            durable usefulness judgments and eval drafts
+│   ├── harness.py             setup --active wiring and canonical mutations
+│   ├── indexing.py            incremental FTS5 and section indexing
+│   ├── search.py              ranking, budgets, context, doctor, and eval
+│   └── schema.sql             disposable SQLite schema
 ├── tools/migrate/             import and reconciliation tools
 ├── agent/                     harness-neutral operating policies
 ├── docs/img/                  rendered README figures

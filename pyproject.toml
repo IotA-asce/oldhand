@@ -5,13 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "oldhand"
 dynamic = ["version"]
-description = "Git-tracked institutional memory for coding agents: reviewed constraints, decisions, failed approaches and operational hazards, stored as Markdown and retrieved locally."
+description = "Git-tracked institutional memory for coding agents with active harness hooks, offline AutoDream consolidation, Markdown storage, and local SQLite FTS5 retrieval."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 keywords = [
-    "agent-memory", "coding-agents", "ai-agents", "developer-tools",
+    "agent-memory", "coding-agents", "ai-agents", "claude-code", "developer-tools",
     "sqlite", "fts5", "local-first", "markdown", "knowledge-management",
+    "obsidian", "hooks", "autodream",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -37,6 +38,7 @@ oldhand = "oldhand.cli:main"
 Homepage = "https://github.com/IotA-asce/oldhand"
 Source = "https://github.com/IotA-asce/oldhand"
 Documentation = "https://github.com/IotA-asce/oldhand/blob/main/START_HERE.md"
+"CLI reference" = "https://github.com/IotA-asce/oldhand/blob/main/docs/CLI_SPEC.md"
 "Obsidian guide" = "https://github.com/IotA-asce/oldhand/blob/main/docs/OBSIDIAN.md"
 Changelog = "https://github.com/IotA-asce/oldhand/blob/main/CHANGELOG.md"
 Issues = "https://github.com/IotA-asce/oldhand/issues"
