@@ -921,19 +921,17 @@ def _git_changed_files(root: Path) -> list[str]:
     return out
 
 
-def context_for_files(root: Path, files: list[str] | None = None,
-                      git_diff: bool = False, limit: int = 5,
-                      collection: str | None = None, expand: bool = False,
-                      json_output: bool = False) -> int:
-    """Proactively retrieve active records relevant to edited or specified files.
-
-    Does not log to `.oldhand/retrieval.jsonl`, which tracks explicit `search`
-    and `show` events for `oldhand usage` and `metrics`.
-    """
+def _collect_context_matches(
+    root: Path,
+    files: list[str] | None = None,
+    git_diff: bool = False,
+    limit: int = 5,
+    collection: str | None = None,
+    expand: bool = False,
+    warn: bool = True,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Collect active records relevant to specified or git-changed files."""
     raw_files = list(files or [])
-    if not raw_files and not git_diff:
-        print("Provide --files and/or --git-diff.", file=sys.stderr)
-        return 2
     if git_diff:
         raw_files.extend(_git_changed_files(root))
 
@@ -946,17 +944,12 @@ def context_for_files(root: Path, files: list[str] | None = None,
             target_files.append(norm)
 
     if not target_files:
-        if json_output:
-            print(json.dumps({
-                "files": [], "collection": collection, "count": 0, "results": [],
-            }, ensure_ascii=False, indent=2))
-        else:
-            print("No changed or specified files to match.")
-        return 0
+        return [], []
 
     con = ensure_db(root)
     try:
-        warn_index_state(root, con)
+        if warn:
+            warn_index_state(root, con)
         status_clause = "AND e.status NOT IN ('superseded','deprecated')"
         collection_clause = "AND c.name = ?" if collection else ""
         filter_params: tuple[Any, ...] = (collection,) if collection else ()
@@ -973,13 +966,7 @@ def context_for_files(root: Path, files: list[str] | None = None,
             if not is_expired(row["expires_at"])
         }
         if not active_by_id:
-            if json_output:
-                print(json.dumps({
-                    "files": target_files, "collection": collection, "count": 0, "results": [],
-                }, ensure_ascii=False, indent=2))
-            else:
-                print("No active matching context records.")
-            return 0
+            return target_files, []
 
         anchors_by_id: dict[str, list[str]] = {}
         for row in con.execute("SELECT entry_id, anchor_path FROM entry_anchors").fetchall():
@@ -1086,68 +1073,152 @@ def context_for_files(root: Path, files: list[str] | None = None,
 
         final = scored[:limit]
         multi = con.execute("SELECT COUNT(*) c FROM collections").fetchone()["c"] > 1
-
-        if json_output:
-            results = []
-            for score, hard, r, reasons, via_graph in final:
-                topics = [row["display_name"] for row in con.execute(
-                    """SELECT t.display_name FROM topics t
-                       JOIN entry_topics et ON et.topic_id=t.id
-                       WHERE et.entry_id=? ORDER BY t.display_name COLLATE NOCASE""",
-                    (r["id"],),
-                ).fetchall()]
-                contradictions, related_context = _record_graph_context(con, str(r["id"]))
-                location = f"{r['collection_name']}/{r['path']}" if multi else r["path"]
-                item = {
-                    "id": r["id"], "title": r["title"], "type": r["entry_type"],
-                    "status": r["status"], "importance": r["importance"],
-                    "scope": r["scope"], "risk": r["risk"],
-                    "durability": r["durability"], "evidence": r["evidence"],
-                    "anchors": anchors_by_id.get(str(r["id"]), []),
-                    "match_reasons": reasons,
-                    "topics": topics, "collection": r["collection_name"],
-                    "path": location, "token_estimate": r["token_estimate"],
-                    "score": round(score, 2), "critical": hard,
-                    "contradictions": contradictions,
-                    "related_context": related_context,
-                    "summary": " ".join(str(r["summary"]).split()),
-                }
-                if via_graph is not None:
-                    item["via_graph"] = via_graph
-                results.append(item)
-            print(json.dumps({
-                "files": target_files, "collection": collection,
-                "count": len(results), "results": results,
-            }, ensure_ascii=False, indent=2))
-        else:
-            if not final:
-                print(f"No matching context records for {', '.join(target_files)}.")
-            for i, (score, hard, r, reasons, via_graph) in enumerate(final, 1):
-                marker = " !" if hard else ""
-                via_tag = (
-                    f" [via {via_graph['relation']} {via_graph['from_id']}]"
-                    if via_graph is not None else ""
-                )
-                print(
-                    f"{i}. [{r['importance'].upper()} | {r['status']} | {','.join(reasons)}]"
-                    f"{marker} {r['title']}{via_tag}"
-                )
-                print(f"   id: {r['id']}")
-                location = f"{r['collection_name']}/{r['path']}" if multi else r["path"]
-                print(f"   path: {location}")
-                contradictions, related_context = _record_graph_context(con, str(r["id"]))
-                for c_item in contradictions:
-                    print(f"   WARNING: contradicts {c_item['id']} ({c_item['title']})")
-                for rc in related_context[:3]:
-                    print(f"   related: {rc['relation']} {rc['id']} ({rc['title']})")
-                summary = " ".join(str(r["summary"]).split())
-                if len(summary) > 360:
-                    summary = summary[:357] + "..."
-                print(f"   {summary}")
-                print()
-        return 0
+        results: list[dict[str, Any]] = []
+        for score, hard, r, reasons, via_graph in final:
+            topics = [row["display_name"] for row in con.execute(
+                """SELECT t.display_name FROM topics t
+                   JOIN entry_topics et ON et.topic_id=t.id
+                   WHERE et.entry_id=? ORDER BY t.display_name COLLATE NOCASE""",
+                (r["id"],),
+            ).fetchall()]
+            contradictions, related_context = _record_graph_context(con, str(r["id"]))
+            location = f"{r['collection_name']}/{r['path']}" if multi else r["path"]
+            item: dict[str, Any] = {
+                "id": r["id"], "title": r["title"], "type": r["entry_type"],
+                "status": r["status"], "importance": r["importance"],
+                "scope": r["scope"], "risk": r["risk"],
+                "durability": r["durability"], "evidence": r["evidence"],
+                "anchors": anchors_by_id.get(str(r["id"]), []),
+                "match_reasons": reasons,
+                "topics": topics, "collection": r["collection_name"],
+                "path": location, "token_estimate": r["token_estimate"],
+                "score": round(score, 2), "critical": hard,
+                "contradictions": contradictions,
+                "related_context": related_context,
+                "summary": " ".join(str(r["summary"]).split()),
+            }
+            if via_graph is not None:
+                item["via_graph"] = via_graph
+            results.append(item)
+        return target_files, results
     finally:
         con.close()
+
+
+def top_critical_invariants(
+    root: Path,
+    limit: int = 2,
+    exclude_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return active non-expired critical or high-risk invariant records."""
+    if limit <= 0:
+        return []
+    skip = exclude_ids or set()
+    con = ensure_db(root)
+    try:
+        rows = con.execute(
+            """SELECT e.id, e.title, e.importance, e.risk, e.durability, e.status,
+                      e.expires_at, e.summary, e.path, c.name AS collection_name
+               FROM entries e
+               JOIN collections c ON c.id = e.collection_id
+               WHERE e.status NOT IN ('superseded','deprecated')
+                 AND (
+                     e.importance = 'critical'
+                     OR (e.risk IN ('critical', 'high') AND e.durability = 'invariant')
+                 )
+               ORDER BY
+                 CASE e.importance WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
+                 CASE e.risk WHEN 'critical' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,
+                 e.title COLLATE NOCASE"""
+        ).fetchall()
+        multi = con.execute("SELECT COUNT(*) c FROM collections").fetchone()["c"] > 1
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            eid = str(row["id"])
+            if eid in skip or is_expired(row["expires_at"]):
+                continue
+            location = f"{row['collection_name']}/{row['path']}" if multi else str(row["path"])
+            out.append({
+                "id": eid,
+                "title": str(row["title"]),
+                "importance": str(row["importance"]),
+                "risk": str(row["risk"]),
+                "durability": str(row["durability"]),
+                "status": str(row["status"]),
+                "path": location,
+                "summary": " ".join(str(row["summary"]).split()),
+            })
+            if len(out) >= limit:
+                break
+        return out
+    finally:
+        con.close()
+
+
+def context_for_files(root: Path, files: list[str] | None = None,
+                      git_diff: bool = False, limit: int = 5,
+                      collection: str | None = None, expand: bool = False,
+                      json_output: bool = False) -> int:
+    """Proactively retrieve active records relevant to edited or specified files.
+
+    Does not log to `.oldhand/retrieval.jsonl`, which tracks explicit `search`
+    and `show` events for `oldhand usage` and `metrics`.
+    """
+    raw_files = list(files or [])
+    if not raw_files and not git_diff:
+        print("Provide --files and/or --git-diff.", file=sys.stderr)
+        return 2
+
+    target_files, results = _collect_context_matches(
+        root,
+        files=raw_files,
+        git_diff=git_diff,
+        limit=limit,
+        collection=collection,
+        expand=expand,
+        warn=True,
+    )
+    if not target_files:
+        if json_output:
+            print(json.dumps({
+                "files": [], "collection": collection, "count": 0, "results": [],
+            }, ensure_ascii=False, indent=2))
+        else:
+            print("No changed or specified files to match.")
+        return 0
+
+    if json_output:
+        print(json.dumps({
+            "files": target_files, "collection": collection,
+            "count": len(results), "results": results,
+        }, ensure_ascii=False, indent=2))
+    else:
+        if not results:
+            print(f"No matching context records for {', '.join(target_files)}.")
+        for i, item in enumerate(results, 1):
+            marker = " !" if item["critical"] else ""
+            via_graph = item.get("via_graph")
+            via_tag = (
+                f" [via {via_graph['relation']} {via_graph['from_id']}]"
+                if via_graph is not None else ""
+            )
+            reasons = ",".join(item["match_reasons"])
+            print(
+                f"{i}. [{item['importance'].upper()} | {item['status']} | {reasons}]"
+                f"{marker} {item['title']}{via_tag}"
+            )
+            print(f"   id: {item['id']}")
+            print(f"   path: {item['path']}")
+            for c_item in item["contradictions"]:
+                print(f"   WARNING: contradicts {c_item['id']} ({c_item['title']})")
+            for rc in item["related_context"][:3]:
+                print(f"   related: {rc['relation']} {rc['id']} ({rc['title']})")
+            summary = item["summary"]
+            if len(summary) > 360:
+                summary = summary[:357] + "..."
+            print(f"   {summary}")
+            print()
+    return 0
 
 
 def _render_show_section_text(row: Any, section: str, matches: list[dict[str, str]]) -> str:

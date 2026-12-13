@@ -22,7 +22,12 @@ stderr; the Windows default code page may not represent memory content.
 oldhand --version
 oldhand guide [writing|vocabulary|importance|lifecycle|exclusions]
 oldhand init <path> [--json]
-oldhand setup <claude|codex|cursor|opencode> [--apply|--undo]
+oldhand setup <claude|antigravity|codex|cursor|opencode> [--active] [--apply|--undo]
+oldhand hook <session-start|post-tool|stop> [--harness <claude|antigravity|generic>] [--budget N] [--json]
+oldhand dream [--if-due] [--force] [--auto-apply] [--stale-days N] [--max-proposals N] [--cooldown-hours H] [--min-sessions N] [--json]
+oldhand dream-status [--json]
+oldhand dream-apply <proposal-id> [--mark-done] [--json]
+oldhand dream-reject <proposal-id> [--reason TEXT] [--json]
 oldhand validate [--json]
 oldhand rebuild [--strict]
 oldhand search "query"
@@ -87,18 +92,54 @@ topics, rather than being inserted into every setup block. Applying setup again
 upgrades an older marked block while preserving surrounding user instructions.
 
 The command never creates hooks, MCP configuration, user-level configuration,
-credentials, or automatic command execution.
+credentials, or automatic command execution unless `--active` is explicitly supplied.
 
 - `claude` creates the dedicated `.claude/rules/oldhand.md` file when it does not
-  already exist.
+  already exist. With `--active`, it also merges project-scoped hooks into
+  `.claude/settings.json` (`SessionStart`, `PostToolUse`, `Stop`) and installs
+  `.claude/commands/oldhand-dream.md`.
+- `antigravity` creates the dedicated `.agents/rules/oldhand.md` file when it does
+  not already exist. With `--active`, it also merges the `oldhand-active` group into
+  `.agents/hooks.json` and installs `.agents/skills/oldhand-dream/SKILL.md`.
 - `cursor` creates `.cursor/rules/oldhand.mdc` as an agent-requested rule, not an
-  always-applied rule.
+  always-applied rule. With `--active`, it also installs `.cursor/rules/oldhand-dream.mdc`
+  and prints a reminder to trigger `oldhand dream` directly since Cursor hooks are
+  not auto-installed.
 - `codex` and `opencode` update only an already-existing root `AGENTS.md`;
   Oldhand will not create or overwrite that shared instruction file.
 
 All targets must remain inside the resolved `--root`; symlink escapes,
 non-regular files, conflicting dedicated files, and malformed ownership
 markers are refused. These are instruction hints, not an enforcement boundary.
+
+## Active operation hooks and AutoDream consolidation
+
+`oldhand hook <session-start|post-tool|stop>` provides lightweight, zero-LLM lifecycle
+hooks for active harness operation:
+
+- `session-start` logs a local event in `.oldhand/sessions.jsonl`, gathers git-diff
+  context matches plus fallback critical/high-risk invariants inside `--budget`, adds
+  pending/due AutoDream notices, and emits harness-native JSON (`claude`,
+  `antigravity`) or plain/JSON output (`generic`).
+- `post-tool` quietly logs repo-relative file touches and tool friction errors from
+  stdin payloads without writing to `.oldhand/retrieval.jsonl` or `metrics/daily.jsonl`.
+- `stop` records turn completion and checks the AutoDream trigger gate, honoring
+  Claude Code's `stop_hook_active` loop guard.
+
+`oldhand dream` runs a deterministic, lock-guarded consolidation sweep under
+`.oldhand/dream/`:
+
+- Enforces cooldown, session/friction/search signal, and backlog cap (`--max-proposals`)
+  when invoked with `--if-due` (bypassed only with `--force`).
+- Detects expired active records, stale `temporary` records, singleton topic-sprawl
+  merge candidates, drifted/missing code anchors, conflict/polarity hints,
+  near-duplicate `compact` pairs, thin summaries, unindexed missed-search eval drafts,
+  and repeated active-session friction or unanchored file hotspots.
+- Stages reviewable proposals under `.oldhand/dream/proposals/` and writes
+  `latest-dossier.json` and `latest-dossier.md`; deterministic safe housekeeping
+  (`retire_expired`, `topic_merge`) can be applied automatically with `--auto-apply`
+  or explicitly via `oldhand dream-apply <id>` / `oldhand dream-reject <id>`.
+- `oldhand dream-status` prints gate readiness, proposal counts, and pending actions.
 
 ## Discovery experience
 

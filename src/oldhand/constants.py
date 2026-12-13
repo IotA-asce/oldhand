@@ -222,3 +222,21 @@ SETUP_GUIDANCE = (
     "- Use normal importance by default; high needs a strong reason and critical should be rare.\n"
     "- Use `oldhand guide writing` for detail; other topics: vocabulary, importance, lifecycle, exclusions.\n"
 )
+
+
+SETUP_ACTIVE_GUIDANCE = (
+    SETUP_GUIDANCE
+    + "- Use `oldhand context --git-diff` on active changes and `oldhand dream` / `oldhand dream-status` to triage consolidation proposals.\n"
+)
+
+
+DREAM_COMMAND_GUIDANCE = (
+    "# Oldhand AutoDream Distillation\n\n"
+    "Run a deterministic consolidation pass and distill only non-obvious durable engineering memory:\n\n"
+    "1. Run `oldhand dream --json` (or `oldhand dream-status --json` to inspect existing pending proposals).\n"
+    "2. Review each pending proposal in `pending_proposals`:\n"
+    "   - Apply deterministic proposals directly with `oldhand dream-apply <id>` (`retire_expired`, `retire_stale_temporary`, `topic_merge`, `eval_case`).\n"
+    "   - Reject false positives with `oldhand dream-reject <id> --reason \"...\"`.\n"
+    "   - For semantic proposals (`anchor_drift`, `conflict_review`, `compact_candidate`, `weak_summary`, `distill_session`), inspect the code/records first, update or distill real findings via `oldhand new` / `oldhand show`, then run `oldhand dream-apply <id> --mark-done`.\n"
+    "3. Run `oldhand validate` when done.\n"
+)

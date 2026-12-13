@@ -17,9 +17,11 @@ import tempfile
 
 from .constants import (
     DIRECT_STATUSES,
+    DREAM_COMMAND_GUIDANCE,
     FRONTMATTER_RE,
     RECORD_ID_RE,
     RETIRED_STATUSES,
+    SETUP_ACTIVE_GUIDANCE,
     SETUP_END,
     SETUP_GUIDANCE,
     SETUP_START,
@@ -37,6 +39,8 @@ def _setup_target(root: Path, harness: str) -> tuple[Path, str, bool]:
     """Return target, file prefix, and whether an existing file is required."""
     if harness == "claude":
         return root / ".claude" / "rules" / "oldhand.md", "", False
+    if harness == "antigravity":
+        return root / ".agents" / "rules" / "oldhand.md", "", False
     if harness == "cursor":
         return (root / ".cursor" / "rules" / "oldhand.mdc",
                 "---\n"
@@ -47,8 +51,8 @@ def _setup_target(root: Path, harness: str) -> tuple[Path, str, bool]:
     return root / "AGENTS.md", "", True
 
 
-def _setup_block() -> str:
-    return f"{SETUP_START}\n{SETUP_GUIDANCE}{SETUP_END}\n"
+def _setup_block(guidance: str = SETUP_GUIDANCE) -> str:
+    return f"{SETUP_START}\n{guidance}{SETUP_END}\n"
 
 
 def _safe_setup_path(root: Path, path: Path) -> bool:
@@ -82,84 +86,383 @@ def _setup_diff(path: Path, before: str, after: str) -> None:
         print(line, end="")
 
 
-def setup_harness(root: Path, harness: str, apply: bool = False,
-                  undo: bool = False) -> int:
-    """Preview or apply a minimal, owned harness instruction change.
-
-    This command intentionally has no side effects unless --apply is given.
-    It is not an integration installer: it never creates hooks, MCP settings,
-    credentials, user-level files, or a root AGENTS.md for shared harnesses.
-    """
-    root = root.resolve()
-    target, prefix, requires_existing = _setup_target(root, harness)
+def _plan_marked_file(
+    root: Path,
+    target: Path,
+    prefix: str,
+    requires_existing: bool,
+    guidance: str,
+    *,
+    undo: bool,
+    missing_undo_ok: bool = False,
+) -> tuple[bool, tuple[Path, str, str, bool] | None]:
+    """Compute a non-mutating before/after plan for a marked Markdown rule/skill file."""
     if not _safe_setup_path(root, target):
-        return 1
+        return False, None
     exists = target.exists()
     if exists and not target.is_file():
         print(f"Refusing setup target that is not a regular file: {target}", file=sys.stderr)
-        return 1
+        return False, None
     if requires_existing and not exists:
-        print(f"{harness} uses a repository AGENTS.md. None exists at {root}; "
-              "Oldhand will not create one. Add the Oldhand guidance manually or create "
-              "AGENTS.md for your own project instructions first.", file=sys.stderr)
-        return 1
+        return False, None
+    if undo and not exists and missing_undo_ok:
+        return True, (target, "", "", False)
     try:
         before = target.read_text(encoding="utf-8") if exists else ""
     except (OSError, UnicodeError) as error:
         print(f"Could not read setup target {target}: {error}", file=sys.stderr)
-        return 1
+        return False, None
     try:
         owned = _owned_setup_range(before)
     except ValueError as error:
         print(f"Refusing setup change in {target}: {error}.", file=sys.stderr)
-        return 1
+        return False, None
 
-    rendered = prefix + _setup_block()
+    block = _setup_block(guidance)
+    rendered = prefix + block
     if undo:
         if owned is None:
-            print(f"No Oldhand-owned setup content found in {target}.")
-            return 0
+            return True, (target, before, before, False)
         after = before[:owned[0]] + before[owned[1]:]
-        # A dedicated file that remains exactly Oldhand's generated shell is also
-        # wholly owned, so it can be removed. Never delete a file that includes
-        # any user content.
-        delete_target = (not requires_existing and before == rendered)
+        delete_target = (
+            not requires_existing
+            and before[:owned[0]] == prefix
+            and before[owned[1]:] == ""
+        )
         if delete_target:
             after = ""
     else:
         if owned is not None:
-            after = before[:owned[0]] + _setup_block() + before[owned[1]:]
+            after = before[:owned[0]] + block + before[owned[1]:]
         elif exists and not requires_existing and before.strip():
             print(f"Refusing to overwrite existing dedicated setup file: {target}. "
                   "Add Oldhand's marked block manually or use --undo only for content "
                   "owned by Oldhand.", file=sys.stderr)
-            return 1
+            return False, None
         elif exists:
-            after = before + ("" if not before or before.endswith("\n") else "\n") + _setup_block()
+            after = before + ("" if not before or before.endswith("\n") else "\n") + block
         else:
             after = rendered
         delete_target = False
+    return True, (target, before, after, delete_target)
 
-    if after == before:
-        print(f"Oldhand setup for {harness} is already up to date: {target}")
+
+def _is_oldhand_claude_hook(entry: Any) -> bool:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("command"), str)
+        and entry["command"].strip().startswith("oldhand hook ")
+    )
+
+
+def _plan_claude_settings(
+    root: Path,
+    *,
+    undo: bool,
+) -> tuple[bool, tuple[Path, str, str, bool] | None]:
+    target = root / ".claude" / "settings.json"
+    if not _safe_setup_path(root, target):
+        return False, None
+    exists = target.exists()
+    if exists and not target.is_file():
+        print(f"Refusing setup target that is not a regular file: {target}", file=sys.stderr)
+        return False, None
+    if undo and not exists:
+        return True, (target, "", "", False)
+    before = ""
+    if exists:
+        try:
+            before = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            print(f"Could not read {target}: {error}", file=sys.stderr)
+            return False, None
+    try:
+        data = json.loads(before) if before.strip() else {}
+    except ValueError as error:
+        print(f"Refusing invalid JSON in {target}: {error}", file=sys.stderr)
+        return False, None
+    if not isinstance(data, dict):
+        print(f"Refusing non-object JSON in {target}.", file=sys.stderr)
+        return False, None
+
+    hooks_raw = data.get("hooks")
+    if hooks_raw is not None and not isinstance(hooks_raw, dict):
+        print(f"Refusing non-object `hooks` field in {target}.", file=sys.stderr)
+        return False, None
+
+    desired_specs = (
+        ("SessionStart", None, "oldhand hook session-start --harness claude"),
+        ("PostToolUse", "*", "oldhand hook post-tool --harness claude"),
+        ("Stop", None, "oldhand hook stop --harness claude"),
+    )
+
+    updated = json.loads(json.dumps(data))
+    hooks_obj = updated.get("hooks")
+    if hooks_obj is None:
+        hooks_obj = {}
+
+    removed_any = False
+    for event_name in list(hooks_obj.keys()):
+        entries = hooks_obj.get(event_name)
+        if not isinstance(entries, list):
+            if not undo:
+                print(f"Refusing non-list `hooks.{event_name}` in {target}.", file=sys.stderr)
+                return False, None
+            continue
+        cleaned_wrappers = []
+        for wrapper in entries:
+            if not isinstance(wrapper, dict):
+                cleaned_wrappers.append(wrapper)
+                continue
+            inner = wrapper.get("hooks")
+            if isinstance(inner, list):
+                kept_inner = [h for h in inner if not _is_oldhand_claude_hook(h)]
+                if len(kept_inner) != len(inner):
+                    removed_any = True
+                    if not kept_inner:
+                        continue
+                    new_wrap = dict(wrapper)
+                    new_wrap["hooks"] = kept_inner
+                    cleaned_wrappers.append(new_wrap)
+                    continue
+            cleaned_wrappers.append(wrapper)
+        if cleaned_wrappers:
+            hooks_obj[event_name] = cleaned_wrappers
+        else:
+            hooks_obj.pop(event_name, None)
+
+    if undo:
+        if not removed_any:
+            return True, (target, before, before, False)
+        if hooks_obj:
+            updated["hooks"] = hooks_obj
+        else:
+            updated.pop("hooks", None)
+        if not updated:
+            return True, (target, before, "", True)
+        after = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+        return True, (target, before, after, False)
+
+    for event_name, matcher, cmd in desired_specs:
+        event_list = hooks_obj.setdefault(event_name, [])
+        if not isinstance(event_list, list):
+            print(f"Refusing non-list `hooks.{event_name}` in {target}.", file=sys.stderr)
+            return False, None
+        wrapper: dict[str, Any] = {}
+        if matcher is not None:
+            wrapper["matcher"] = matcher
+        wrapper["hooks"] = [{"type": "command", "command": cmd}]
+        event_list.append(wrapper)
+
+    updated["hooks"] = hooks_obj
+    if exists and data == updated:
+        return True, (target, before, before, False)
+    after = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+    return True, (target, before, after, False)
+
+
+def _plan_antigravity_hooks(
+    root: Path,
+    *,
+    undo: bool,
+) -> tuple[bool, tuple[Path, str, str, bool] | None]:
+    target = root / ".agents" / "hooks.json"
+    if not _safe_setup_path(root, target):
+        return False, None
+    exists = target.exists()
+    if exists and not target.is_file():
+        print(f"Refusing setup target that is not a regular file: {target}", file=sys.stderr)
+        return False, None
+    if undo and not exists:
+        return True, (target, "", "", False)
+    before = ""
+    if exists:
+        try:
+            before = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            print(f"Could not read {target}: {error}", file=sys.stderr)
+            return False, None
+    try:
+        data = json.loads(before) if before.strip() else {}
+    except ValueError as error:
+        print(f"Refusing invalid JSON in {target}: {error}", file=sys.stderr)
+        return False, None
+    if not isinstance(data, dict):
+        print(f"Refusing non-object JSON in {target}.", file=sys.stderr)
+        return False, None
+
+    group = {
+        "SessionStart": [
+            {
+                "type": "command",
+                "command": "oldhand hook session-start --harness antigravity",
+                "timeout": 5,
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "oldhand hook post-tool --harness antigravity",
+                        "timeout": 5,
+                    }
+                ],
+            }
+        ],
+        "Stop": [
+            {
+                "type": "command",
+                "command": "oldhand hook stop --harness antigravity",
+                "timeout": 5,
+            }
+        ],
+    }
+
+    updated = json.loads(json.dumps(data))
+    if undo:
+        if "oldhand-active" not in updated:
+            return True, (target, before, before, False)
+        updated.pop("oldhand-active", None)
+        if not updated:
+            return True, (target, before, "", True)
+        after = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+        return True, (target, before, after, False)
+
+    updated["oldhand-active"] = group
+    if exists and data == updated:
+        return True, (target, before, before, False)
+    after = json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
+    return True, (target, before, after, False)
+
+
+def setup_harness(root: Path, harness: str, apply: bool = False,
+                  undo: bool = False, active: bool = False) -> int:
+    """Preview or apply a minimal, owned harness instruction change.
+
+    Without `--active`, this writes only the conservative owned guidance rule/block
+    after previewing a diff.  With `--active`, it also configures project-scoped
+    lifecycle hooks and the AutoDream workflow command/skill for supported harnesses.
+    """
+    root = root.resolve()
+    target, prefix, requires_existing = _setup_target(root, harness)
+    if requires_existing and not target.exists():
+        if not _safe_setup_path(root, target):
+            return 1
+        print(f"{harness} uses a repository AGENTS.md. None exists at {root}; "
+              "Oldhand will not create one. Add the Oldhand guidance manually or create "
+              "AGENTS.md for your own project instructions first.", file=sys.stderr)
+        return 1
+
+    rule_guidance = SETUP_ACTIVE_GUIDANCE if (active and not undo) else SETUP_GUIDANCE
+    plans: list[tuple[Path, str, str, bool]] = []
+
+    ok, main_plan = _plan_marked_file(
+        root, target, prefix, requires_existing, rule_guidance, undo=undo,
+    )
+    if not ok or main_plan is None:
+        return 1
+    plans.append(main_plan)
+
+    if active or undo:
+        if harness == "claude":
+            ok_s, s_plan = _plan_claude_settings(root, undo=undo)
+            if not ok_s or s_plan is None:
+                return 1
+            if s_plan[1] != s_plan[2] or active:
+                plans.append(s_plan)
+
+            cmd_target = root / ".claude" / "commands" / "oldhand-dream.md"
+            ok_c, c_plan = _plan_marked_file(
+                root, cmd_target, "", False, DREAM_COMMAND_GUIDANCE,
+                undo=undo, missing_undo_ok=True,
+            )
+            if not ok_c or c_plan is None:
+                return 1
+            if c_plan[1] != c_plan[2] or active:
+                plans.append(c_plan)
+
+        elif harness == "antigravity":
+            ok_h, h_plan = _plan_antigravity_hooks(root, undo=undo)
+            if not ok_h or h_plan is None:
+                return 1
+            if h_plan[1] != h_plan[2] or active:
+                plans.append(h_plan)
+
+            skill_target = root / ".agents" / "skills" / "oldhand-dream" / "SKILL.md"
+            skill_prefix = (
+                "---\n"
+                "name: oldhand-dream\n"
+                "description: Run Oldhand AutoDream offline memory distillation and consolidation.\n"
+                "---\n\n"
+            )
+            ok_k, k_plan = _plan_marked_file(
+                root, skill_target, skill_prefix, False, DREAM_COMMAND_GUIDANCE,
+                undo=undo, missing_undo_ok=True,
+            )
+            if not ok_k or k_plan is None:
+                return 1
+            if k_plan[1] != k_plan[2] or active:
+                plans.append(k_plan)
+
+        elif harness == "cursor":
+            dream_rule = root / ".cursor" / "rules" / "oldhand-dream.mdc"
+            dream_prefix = (
+                "---\n"
+                "description: Run Oldhand AutoDream offline memory distillation and consolidation.\n"
+                "---\n\n"
+            )
+            ok_d, d_plan = _plan_marked_file(
+                root, dream_rule, dream_prefix, False, DREAM_COMMAND_GUIDANCE,
+                undo=undo, missing_undo_ok=True,
+            )
+            if not ok_d or d_plan is None:
+                return 1
+            if d_plan[1] != d_plan[2] or active:
+                plans.append(d_plan)
+
+    changed = [item for item in plans if item[1] != item[2] or item[3]]
+    if not changed:
+        if undo and not active:
+            print(f"No Oldhand-owned setup content found in {target}.")
+        else:
+            print(f"Oldhand setup for {harness} is already up to date: {target}")
         return 0
-    _setup_diff(target.relative_to(root), before, after)
+
+    for item_target, before, after, _delete in changed:
+        _setup_diff(item_target.relative_to(root), before, after)
+
     if not apply:
         print("Dry run only. Re-run with --apply to write this change.")
         return 0
+
     try:
-        if delete_target:
-            target.unlink()
-            print(f"Removed Oldhand-owned setup file: {target}")
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not _safe_setup_path(root, target):
+        for item_target, _before, after, delete_target in changed:
+            if not _safe_setup_path(root, item_target):
                 return 1
-            _atomic_write(target, after.encode("utf-8"))
-            print(f"Applied Oldhand setup for {harness}: {target}")
+            if delete_target:
+                item_target.unlink()
+                print(f"Removed Oldhand-owned setup file: {item_target}")
+            else:
+                item_target.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write(item_target, after.encode("utf-8"))
+                print(f"Applied Oldhand setup for {harness}: {item_target}")
     except OSError as error:
-        print(f"Could not write setup target {target}: {error}", file=sys.stderr)
+        print(f"Could not write setup target {item_target}: {error}", file=sys.stderr)
         return 1
+
+    if active and not undo:
+        if harness == "cursor":
+            print(
+                "Note: Cursor project hooks are not auto-installed; run `oldhand dream` "
+                "or trigger the `oldhand-dream` rule between tasks."
+            )
+        elif harness in ("codex", "opencode"):
+            print(
+                f"Note: {harness} has no standardized project hook schema; invoke "
+                "`oldhand context --git-diff` and `oldhand dream` manually or on a schedule."
+            )
     return 0
 
 

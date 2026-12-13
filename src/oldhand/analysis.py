@@ -111,20 +111,8 @@ def _summary_polarity(text: str) -> str | None:
     return None
 
 
-def conflicts(root: Path, threshold: float) -> int:
-    """Report records that contradict each other or themselves.
-
-    Nothing here is applied automatically, deliberately. An earlier version
-    auto-retired records whose text announced they were stale; measured
-    against a real archive it was wrong on two of four, because a record can
-    say "SUPERSEDED" and still be the live answer ("OUTDATED HEADLINE, KEPT
-    FOR THE HISTORY", "superseded ... still true: no other method works").
-
-    The difference is authorial intent, which no pattern recovers. Retiring
-    such a record removes it from every default search silently, which is the
-    precise failure this system exists to prevent, so the tool finds and
-    explains and a person decides.
-    """
+def _collect_conflict_findings(root: Path, threshold: float = 0.5) -> dict[str, Any]:
+    """Collect structured contradiction, staleness, drift, and duplicate findings."""
     con = ensure_db(root)
     try:
         rows = con.execute(
@@ -147,8 +135,16 @@ def conflicts(root: Path, threshold: float) -> int:
     finally:
         con.close()
     if not rows:
-        print("No records to check.")
-        return 0
+        return {
+            "checked": 0,
+            "stale_summary": [],
+            "declared_stale": [],
+            "expired_current": [],
+            "drifted_anchors": [],
+            "polarity_hints": [],
+            "near_duplicates": [],
+            "already_resolved": 0,
+        }
 
     records = [dict(r) for r in rows]
 
@@ -156,7 +152,6 @@ def conflicts(root: Path, threshold: float) -> int:
     git_cache: dict[tuple[Path, str], str | None] = {}
     for r in records:
         summary = str(r["summary"]).lower()
-        body = str(r["body"]).lower()
         status = str(r["status"])
         if status not in RETIRED_STATUSES and is_expired(r["expires_at"]):
             expired_current.append(r)
@@ -172,12 +167,8 @@ def conflicts(root: Path, threshold: float) -> int:
         m = CORRECTION_RE.search(str(r["body"]))
         body_corrects = bool(m)
         summary_corrects = bool(SUMMARY_MENTION_RE.search(str(r["summary"])))
-        # A record whose own title announces the correction is not hiding it.
         if SUMMARY_MENTION_RE.search(str(r["title"])):
             summary_corrects = True
-        # Nor is one whose summary simply states the corrected fact without
-        # calling it a correction, which is the ideal end state. Keywords
-        # cannot see that; content overlap can.
         if body_corrects and not summary_corrects:
             line = str(r["body"])[m.start():m.start() + 300].splitlines()[0]
             claim = _dup_tokens(SUMMARY_MENTION_RE.sub("", line))
@@ -186,16 +177,12 @@ def conflicts(root: Path, threshold: float) -> int:
         if body_corrects and not summary_corrects:
             stale_summary.append(r)
 
-        # Strip code spans first: an identifier is never a claim about the
-        # record that contains it.
         plain = re.sub(r"`[^`]*`", " ", str(r["summary"]))
         says_stale = bool(DECLARED_STALE_RE.search(plain[:400]))
-        kept = any(m in summary[:600] for m in KEPT_ON_PURPOSE)
+        kept = any(marker in summary[:600] for marker in KEPT_ON_PURPOSE)
         if says_stale and not kept and status not in RETIRED_STATUSES:
             declared_stale.append(r)
 
-    # Near-duplicates and opposite-polarity hints over title + summary only,
-    # indexed via inverted token postings to skip zero-overlap pairs.
     MIN_TOKENS = 6
     toks = [(_dup_tokens(f"{r['title']} {r['summary']}"), r) for r in records]
     polarities = [_summary_polarity(f"{r['title']} {r['summary']}") for r in records]
@@ -243,8 +230,47 @@ def conflicts(root: Path, threshold: float) -> int:
                 polarity_pairs.append((score, a, b, pol_a, pol_b))
     pairs.sort(key=lambda x: -x[0])
     polarity_pairs.sort(key=lambda x: -x[0])
+    return {
+        "checked": len(records),
+        "stale_summary": stale_summary,
+        "declared_stale": declared_stale,
+        "expired_current": expired_current,
+        "drifted_anchors": drifted_anchors,
+        "polarity_hints": polarity_pairs,
+        "near_duplicates": pairs,
+        "already_resolved": already_resolved,
+    }
 
-    print(f"checked {len(records)} record(s)")
+
+def conflicts(root: Path, threshold: float) -> int:
+    """Report records that contradict each other or themselves.
+
+    Nothing here is applied automatically, deliberately. An earlier version
+    auto-retired records whose text announced they were stale; measured
+    against a real archive it was wrong on two of four, because a record can
+    say "SUPERSEDED" and still be the live answer ("OUTDATED HEADLINE, KEPT
+    FOR THE HISTORY", "superseded ... still true: no other method works").
+
+    The difference is authorial intent, which no pattern recovers. Retiring
+    such a record removes it from every default search silently, which is the
+    precise failure this system exists to prevent, so the tool finds and
+    explains and a person decides.
+    """
+    findings = _collect_conflict_findings(root, threshold)
+    checked = int(findings["checked"])
+    if not checked:
+        print("No records to check.")
+        return 0
+
+    stale_summary = findings["stale_summary"]
+    declared_stale = findings["declared_stale"]
+    expired_current = findings["expired_current"]
+    drifted_anchors = findings["drifted_anchors"]
+    polarity_pairs = findings["polarity_hints"]
+    pairs = findings["near_duplicates"]
+    already_resolved = int(findings["already_resolved"])
+
+    print(f"checked {checked} record(s)")
     print(f"  summaries hiding a correction : {len(stale_summary)}")
     print(f"  declared stale, status current: {len(declared_stale)}")
     print(f"  expired, status current       : {len(expired_current)}")

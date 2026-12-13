@@ -77,6 +77,20 @@ from .search import (
     show,
     usage,
 )
+from .active import (  # noqa: F401,E402
+    ACTIVE_HARNESSES,
+    DEFAULT_HOOK_BUDGET,
+    hook_post_tool,
+    hook_session_start,
+    hook_stop,
+)
+from .dream import (  # noqa: F401,E402
+    dream_apply,
+    dream_reject,
+    dream_status,
+    evaluate_dream_gate,
+    run_dream,
+)
 from .analysis import (
     conflicts,
     metrics,
@@ -116,6 +130,7 @@ from .constants import (  # noqa: F401,E402
     EVIDENCE_BOOST,
     EVIDENCE_THRESHOLD,
     EXACT_MATCH_BOOST,
+    DREAM_COMMAND_GUIDANCE,
     FEEDBACK_CHANGED_TASK,
     FEEDBACK_JUDGES,
     FEEDBACK_LABELS,
@@ -143,6 +158,7 @@ from .constants import (  # noqa: F401,E402
     SECTION_MARKER,
     SECTION_PENALTY,
     SECTION_RE,
+    SETUP_ACTIVE_GUIDANCE,
     SETUP_END,
     SETUP_GUIDANCE,
     SETUP_START,
@@ -222,6 +238,20 @@ from .search import (  # noqa: F401,E402
     search,
     show,
     usage,
+)
+from .active import (  # noqa: F401,E402
+    ACTIVE_HARNESSES,
+    DEFAULT_HOOK_BUDGET,
+    hook_post_tool,
+    hook_session_start,
+    hook_stop,
+)
+from .dream import (  # noqa: F401,E402
+    dream_apply,
+    dream_reject,
+    dream_status,
+    evaluate_dream_gate,
+    run_dream,
 )
 from .analysis import (  # noqa: F401,E402
     CORRECTION_RE,
@@ -334,11 +364,53 @@ def main() -> int:
     p_init.add_argument("--json", dest="json_output", action="store_true",
                         help="emit one machine-readable JSON document")
     p_setup = sub.add_parser("setup", help="preview a conservative harness instruction")
-    p_setup.add_argument("harness", choices=("claude", "codex", "cursor", "opencode"))
+    p_setup.add_argument("harness", choices=("claude", "antigravity", "codex", "cursor", "opencode"))
     p_setup.add_argument("--apply", action="store_true",
                          help="write the displayed project-local change")
     p_setup.add_argument("--undo", action="store_true",
                          help="remove only Oldhand-owned setup content (requires --apply to write)")
+    p_setup.add_argument("--active", action="store_true",
+                         help="wire project-local active hooks and AutoDream workflow where supported")
+
+    p_hook = sub.add_parser("hook", help="active-operation harness hook handlers")
+    p_hook.add_argument("event", choices=("session-start", "post-tool", "stop"))
+    p_hook.add_argument("--harness", choices=ACTIVE_HARNESSES, default="generic")
+    p_hook.add_argument("--budget", type=positive_int, default=DEFAULT_HOOK_BUDGET,
+                        help="approximate output token budget for session-start briefs")
+    p_hook.add_argument("--json", dest="json_output", action="store_true",
+                        help="emit one machine-readable JSON document (generic harness)")
+
+    p_dream = sub.add_parser("dream", help="run AutoDream offline consolidation and proposal staging")
+    p_dream.add_argument("--if-due", action="store_true",
+                         help="skip unless the cooldown/session/signal gate is due")
+    p_dream.add_argument("--force", action="store_true",
+                         help="run and stage proposals ignoring cooldown and backlog cap")
+    p_dream.add_argument("--auto-apply", action="store_true",
+                         help="immediately apply deterministic safe housekeeping proposals")
+    p_dream.add_argument("--stale-days", type=positive_int, default=30,
+                         help="age threshold in days for temporary record triage (default: 30)")
+    p_dream.add_argument("--max-proposals", type=positive_int, default=5,
+                         help="maximum pending proposal backlog before deferring new items (default: 5)")
+    p_dream.add_argument("--cooldown-hours", type=float, default=12.0,
+                         help="minimum hours between unforced --if-due runs (default: 12.0)")
+    p_dream.add_argument("--min-sessions", type=positive_int, default=3,
+                         help="session count that overrides cooldown in --if-due checks (default: 3)")
+    p_dream.add_argument("--json", dest="json_output", action="store_true",
+                         help="emit the full AutoDream dossier as JSON")
+
+    p_dream_status = sub.add_parser("dream-status", help="inspect AutoDream state and pending proposals")
+    p_dream_status.add_argument("--json", dest="json_output", action="store_true")
+
+    p_dream_apply = sub.add_parser("dream-apply", help="apply a deterministic AutoDream proposal or mark done")
+    p_dream_apply.add_argument("proposal_id")
+    p_dream_apply.add_argument("--mark-done", action="store_true",
+                               help="mark a semantic review proposal completed after manual edits")
+    p_dream_apply.add_argument("--json", dest="json_output", action="store_true")
+
+    p_dream_reject = sub.add_parser("dream-reject", help="reject a pending AutoDream proposal")
+    p_dream_reject.add_argument("proposal_id")
+    p_dream_reject.add_argument("--reason", help="optional rejection reason recorded for audit")
+    p_dream_reject.add_argument("--json", dest="json_output", action="store_true")
 
     p_rebuild = sub.add_parser("rebuild")
     p_rebuild.add_argument("--strict", action="store_true",
@@ -654,7 +726,7 @@ def main() -> int:
     root = workspace_root(args.root)
     # `setup` must be a true preview by default; recording daily metrics would
     # make its dry-run mutate the archive.
-    if args.command in (None, "selftest", "setup"):
+    if args.command in (None, "selftest", "setup", "hook"):
         return _dispatch(args, root)
     # Record once the command has returned - including a nonzero return or an
     # exception - so today's upsert observes its final archive and log state.
@@ -670,7 +742,37 @@ def _dispatch(args, root: Path) -> int:
     if args.command == "rebuild":
         return rebuild(root, strict=args.strict)
     if args.command == "setup":
-        return setup_harness(root, args.harness, args.apply, args.undo)
+        return setup_harness(root, args.harness, args.apply, args.undo, active=args.active)
+    if args.command == "hook":
+        if args.event == "session-start":
+            return hook_session_start(
+                root, harness=args.harness, budget=args.budget, json_output=args.json_output,
+            )
+        if args.event == "post-tool":
+            return hook_post_tool(root, harness=args.harness, json_output=args.json_output)
+        return hook_stop(root, harness=args.harness, json_output=args.json_output)
+    if args.command == "dream":
+        return run_dream(
+            root,
+            if_due=args.if_due,
+            force=args.force,
+            auto_apply=args.auto_apply,
+            stale_days=args.stale_days,
+            max_proposals=args.max_proposals,
+            cooldown_hours=args.cooldown_hours,
+            min_sessions=args.min_sessions,
+            json_output=args.json_output,
+        )
+    if args.command == "dream-status":
+        return dream_status(root, json_output=args.json_output)
+    if args.command == "dream-apply":
+        return dream_apply(
+            root, args.proposal_id, mark_done=args.mark_done, json_output=args.json_output,
+        )
+    if args.command == "dream-reject":
+        return dream_reject(
+            root, args.proposal_id, reason=args.reason, json_output=args.json_output,
+        )
     if args.command == "validate":
         return validate_cmd(root, args.json_output)
     if args.command == "search":

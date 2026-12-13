@@ -8,6 +8,23 @@ released versions.
 
 ## [Unreleased]
 
+### Added
+
+- Active-operation harness hooks (`oldhand hook session-start|post-tool|stop`)
+  with `--harness claude|antigravity|generic` and `--budget N` for live git-diff
+  briefs, critical invariant reminders, local `.oldhand/sessions.jsonl`
+  telemetry, and loop-guarded turn checks.
+- Offline AutoDream consolidation (`oldhand dream`, `oldhand dream-status`,
+  `oldhand dream-apply`, `oldhand dream-reject`) detecting expired records,
+  stale temporary notes, singleton topic-sprawl merges, drifted anchors,
+  conflict/compact candidates, weak summaries, unindexed missed-search evals,
+  and repeated active-session friction/unanchored hotspots under `.oldhand/dream/`
+  with cooldown, signal, and backlog gates.
+- Opt-in active harness installation via `oldhand setup <harness> --active`
+  (adding `antigravity`, merging project-scoped hooks into
+  `.claude/settings.json` / `.agents/hooks.json`, and installing
+  `/oldhand-dream` commands, skills, or rules with full `--undo` cleanup).
+
 ## [0.7.0b1] - 2026-12-10
 
 ### Added
@@ -174,6 +191,23 @@ moved to `tests/`. Behaviour is unchanged; 187 tests pass on Python
 3.10-3.13 on Linux and macOS.
 
 ## [Unreleased]
+
+### Added
+
+- Active-operation harness hooks (`oldhand hook session-start|post-tool|stop`)
+  with `--harness claude|antigravity|generic` and `--budget N` for live git-diff
+  briefs, critical invariant reminders, local `.oldhand/sessions.jsonl`
+  telemetry, and loop-guarded turn checks.
+- Offline AutoDream consolidation (`oldhand dream`, `oldhand dream-status`,
+  `oldhand dream-apply`, `oldhand dream-reject`) detecting expired records,
+  stale temporary notes, singleton topic-sprawl merges, drifted anchors,
+  conflict/compact candidates, weak summaries, unindexed missed-search evals,
+  and repeated active-session friction/unanchored hotspots under `.oldhand/dream/`
+  with cooldown, signal, and backlog gates.
+- Opt-in active harness installation via `oldhand setup <harness> --active`
+  (adding `antigravity`, merging project-scoped hooks into
+  `.claude/settings.json` / `.agents/hooks.json`, and installing
+  `/oldhand-dream` commands, skills, or rules with full `--undo` cleanup).
 
 ## [0.7.0b1] - 2026-12-10
 

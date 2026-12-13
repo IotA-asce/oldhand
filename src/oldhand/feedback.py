@@ -302,25 +302,13 @@ def _existing_eval_queries(root: Path, split: str) -> set[str]:
     return out
 
 
-def propose_eval_cases(
+def collect_eval_proposals(
     root: Path,
     *,
     split: str = "regression",
     judge: str | None = None,
-    json_output: bool = False,
-) -> int:
-    """Emit read-only draft eval cases from `'missed'` feedback judgments.
-
-    Never modifies `eval/queries.jsonl` or `eval/holdout.jsonl`; proposed cases
-    require explicit review and concrete expected record IDs before being added.
-    """
-    if split not in ("regression", "holdout"):
-        print(f"Invalid split: {split}", file=sys.stderr)
-        return 2
-    if judge is not None and judge not in FEEDBACK_JUDGES:
-        print(f"Invalid feedback judge: {judge}", file=sys.stderr)
-        return 2
-
+) -> dict[str, Any]:
+    """Build read-only draft eval cases from `'missed'` feedback judgments."""
     _, _, _, effective = _load_feedback_records(root)
     missed_rows = [
         row for row in effective.values()
@@ -367,16 +355,43 @@ def propose_eval_cases(
             "draft_row": {"q": query_text, "expect": ["<expected-record-id>"]},
         })
 
+    return {
+        "split": split,
+        "target_file": target_file,
+        "judge_filter": judge,
+        "mutated": False,
+        "count": len(proposals),
+        "proposals": proposals,
+        "unresolved": unresolved,
+    }
+
+
+def propose_eval_cases(
+    root: Path,
+    *,
+    split: str = "regression",
+    judge: str | None = None,
+    json_output: bool = False,
+) -> int:
+    """Emit read-only draft eval cases from `'missed'` feedback judgments.
+
+    Never modifies `eval/queries.jsonl` or `eval/holdout.jsonl`; proposed cases
+    require explicit review and concrete expected record IDs before being added.
+    """
+    if split not in ("regression", "holdout"):
+        print(f"Invalid split: {split}", file=sys.stderr)
+        return 2
+    if judge is not None and judge not in FEEDBACK_JUDGES:
+        print(f"Invalid feedback judge: {judge}", file=sys.stderr)
+        return 2
+
+    payload = collect_eval_proposals(root, split=split, judge=judge)
+    target_file = payload["target_file"]
+    proposals = payload["proposals"]
+    unresolved = payload["unresolved"]
+
     if json_output:
-        print(json.dumps({
-            "split": split,
-            "target_file": target_file,
-            "judge_filter": judge,
-            "mutated": False,
-            "count": len(proposals),
-            "proposals": proposals,
-            "unresolved": unresolved,
-        }, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     if not proposals and not unresolved:

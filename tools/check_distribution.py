@@ -36,10 +36,10 @@ def main() -> int:
                        env=env, check=True)
         archive = base / "记忆 archive"
 
-        def run(*args: str) -> str:
+        def run(*args: str, input_text: str | None = None) -> str:
             result = subprocess.run([str(cli), "--root", str(archive), *args],
-                                    cwd=base, env=env, capture_output=True,
-                                    encoding="utf-8", check=True)
+                                    cwd=base, env=env, input=input_text,
+                                    capture_output=True, encoding="utf-8", check=True)
             return result.stdout
 
         print(run("--version").strip())
@@ -107,6 +107,30 @@ def main() -> int:
             raise RuntimeError("Installed guide walkthrough did not retire its record")
         if "guide-example" not in run("search", "--history", "fixture cache"):
             raise RuntimeError("Installed guide walkthrough lost retired history")
+        hook_out = json.loads(run("hook", "session-start", "--harness", "claude",
+                                  input_text='{"session_id":"dist-smoke"}'))
+        if "hookSpecificOutput" not in hook_out:
+            raise RuntimeError("Installed CLI hook session-start failed")
+        dream_out = json.loads(run("dream", "--json"))
+        if dream_out["summary"]["pending_total"] < 1:
+            raise RuntimeError("Installed CLI dream staged no proposals")
+        dream_stat = json.loads(run("dream-status", "--json"))
+        if dream_stat["counts"]["pending"] != dream_out["summary"]["pending_total"]:
+            raise RuntimeError("Installed CLI dream-status count mismatch")
+        weak_prop = next(
+            (p for p in dream_out["pending_proposals"] if p["kind"] == "weak_summary"),
+            None,
+        )
+        if weak_prop is None or not json.loads(
+            run("dream-apply", weak_prop["id"], "--mark-done", "--json")
+        )["applied"]:
+            raise RuntimeError("Installed CLI dream-apply --mark-done failed")
+        run("setup", "claude", "--active", "--apply")
+        if not (archive / ".claude" / "settings.json").is_file():
+            raise RuntimeError("Installed CLI setup claude --active failed")
+        run("setup", "claude", "--undo", "--apply")
+        if (archive / ".claude" / "settings.json").exists():
+            raise RuntimeError("Installed CLI setup claude --undo failed")
         log = archive / ".oldhand" / "retrieval.jsonl"
         log.write_text(json.dumps({"at": "2026-11-15", "action": "search",
                                    "query": "private fixture query", "returned": []})
