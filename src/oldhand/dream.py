@@ -585,6 +585,14 @@ def run_dream(
                    ORDER BY e.id"""
             ).fetchall()
             topic_merges = _find_topic_merge_candidates(con)
+            proc_ids = {
+                str(r["entry_id"])
+                for r in con.execute(
+                    """SELECT et.entry_id FROM entry_topics et
+                       JOIN topics t ON t.id = et.topic_id
+                       WHERE t.topic_key = 'procedure'"""
+                ).fetchall()
+            }
             state = _load_state(
                 root,
                 cooldown_hours=cooldown_hours,
@@ -685,6 +693,25 @@ def run_dream(
                     rid,
                     f"Review stale temporary record {rid}",
                     f"Marked `temporary` and untouched since {row['updated_at']}.",
+                    f"oldhand status {rid} historical",
+                    auto_applicable=False,
+                    meta={"record_id": rid, "updated_at": str(row["updated_at"])},
+                )
+
+        # 3b. Stale procedure records (reviewable drift check, never auto-mutated)
+        for row in active_rows:
+            rid = str(row["id"])
+            if is_expired(row["expires_at"], now=now_dt):
+                continue
+            if rid not in proc_ids and not str(row["title"]).lower().startswith("procedure:"):
+                continue
+            ref_dt = _parse_event_dt(row["updated_at"]) or _parse_event_dt(row["created_at"])
+            if ref_dt is not None and ref_dt < stale_cutoff:
+                add_candidate(
+                    "stale_procedure",
+                    rid,
+                    f"Review stale procedure {rid}",
+                    f"Procedure untouched since {row['updated_at']}; verify UI/API steps still hold.",
                     f"oldhand status {rid} historical",
                     auto_applicable=False,
                     meta={"record_id": rid, "updated_at": str(row["updated_at"])},

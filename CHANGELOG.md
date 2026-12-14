@@ -8,6 +8,22 @@ released versions.
 
 ## [Unreleased]
 
+## [0.9.0b1] - 2026-12-14
+
+### Added
+
+- Opt-in abstention cutoffs on `oldhand search`: `--min-score N` and corpus-independent
+  `--min-coverage R` (`0..1`), plus per-hit `coverage` and filtered counts in `--json`
+  and text output.
+- `oldhand sync-skills --source <dir>... [--output skills] [--trust local|repo] [--dry-run] [--json]`
+  for on-demand skill indexing across flat (`*/SKILL.md`) and plugin (`*/skills/*/SKILL.md`)
+  directories with strict `realpath` symlink-escape protection and trust-tier tagging.
+- Non-blocking security, privacy, and procedure hygiene warnings in `oldhand validate`
+  covering secret/credential patterns, messaging JIDs/phone numbers, prompt-injection or
+  standing-permission phrases, and missing `## Verification` sections on procedures.
+- AutoDream `stale_procedure` detector in `oldhand dream` flagging untouched procedure
+  records for review without auto-mutating canonical notes.
+
 ## [0.8.0b1] - 2026-12-13
 
 ### Added

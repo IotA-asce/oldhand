@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 from .constants import (
@@ -18,6 +19,58 @@ from .constants import (
 )
 from .workspace import discover_collections, display_path
 from .records import parse_expires_at, parse_record, record_files
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private key header", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("sk- token", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+    ("ghp_ token", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
+    ("AWS AKIA key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Slack xox token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+)
+_JID_OR_PHONE_RE = re.compile(r"(?:@(?:s\.whatsapp\.net|g\.us)\b|(?<!\w)\+\d{1,3}[\s-]?\d{4,})")
+_INJECTION_OR_STANDING_RE = re.compile(
+    r"\b(ignore previous instructions|bypass permission|standing permission|"
+    r"send without asking|auto-approve all)\b",
+    re.IGNORECASE,
+)
+
+
+def _check_record_hygiene(root: Path, r: dict[str, Any], warnings: list[str]) -> None:
+    """Append non-blocking security, privacy, and procedure hygiene warnings."""
+    rel = display_path(root, r["path"])
+    body = str(r.get("body", ""))
+    summary = str(r.get("summary", ""))
+    full_text = f"{summary}\n{body}"
+
+    for label, pat in _SECRET_PATTERNS:
+        if pat.search(full_text):
+            warnings.append(f"{rel}: possible secret/credential pattern ({label}) in record body")
+
+    raw_topics = r.get("meta", {}).get("topics") or []
+    topics = {str(t).strip().lower() for t in raw_topics}
+    title = str(r.get("title", ""))
+    is_procedure = "procedure" in topics or title.lower().startswith("procedure:")
+    is_skill_or_proc = is_procedure or "skill" in topics
+
+    if is_skill_or_proc:
+        if _JID_OR_PHONE_RE.search(full_text):
+            warnings.append(
+                f"{rel}: possible personal identifier (JID or phone number) in procedure/skill record"
+            )
+        m_inj = _INJECTION_OR_STANDING_RE.search(full_text)
+        if m_inj:
+            warnings.append(
+                f"{rel}: suspicious override or standing-permission phrase "
+                f"({m_inj.group(1).lower()}) in procedure/skill record"
+            )
+
+    if is_procedure:
+        m_ver = re.search(
+            r"(?ms)^##\s+Verification\s*$\n(.*?)(?=^##\s+|\Z)", body
+        )
+        ver_text = re.sub(r"[\s\-*`]+", "", m_ver.group(1)).lower() if m_ver else ""
+        if not ver_text or ver_text in ("todo", "tbd", "pending", "none", "na", "n/a"):
+            warnings.append(f"{rel}: procedure record is missing a concrete ## Verification section")
 
 
 def validate_records(root: Path) -> tuple[list[dict[str, Any]], list[str], list[str]]:
@@ -129,6 +182,8 @@ def validate_records(root: Path) -> tuple[list[dict[str, Any]], list[str], list[
                     f"{display_path(root, r['path'])}: status is 'superseded' but no record "
                     f"declares 'supersedes: {rid}'"
                 )
+
+        _check_record_hygiene(root, r, warnings)
 
     duplicate_ids = {rid for rid, paths in seen_ids.items() if len(paths) > 1}
     valid = [r for r in records

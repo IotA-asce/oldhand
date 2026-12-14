@@ -131,6 +131,22 @@ def main() -> int:
         run("setup", "claude", "--undo", "--apply")
         if (archive / ".claude" / "settings.json").exists():
             raise RuntimeError("Installed CLI setup claude --undo failed")
+        skill_src = base / "skills_src" / "demo-plugin" / "skills" / "sample-skill"
+        skill_src.mkdir(parents=True)
+        (skill_src / "SKILL.md").write_text(
+            "---\nname: sample-skill\ndescription: Smoke test skill.\n---\n\n# Sample\n\nDetails.\n",
+            encoding="utf-8",
+        )
+        sync_out = json.loads(
+            run("sync-skills", "--source", str(base / "skills_src"), "--trust", "local", "--json")
+        )
+        if sync_out["synced_count"] != 1:
+            raise RuntimeError("Installed CLI sync-skills failed")
+        cov_empty = json.loads(
+            run("search", "unrelated zzzqwerty", "--min-coverage", "0.8", "--json")
+        )
+        if cov_empty["count"] != 0:
+            raise RuntimeError("Installed CLI search --min-coverage failed")
         log = archive / ".oldhand" / "retrieval.jsonl"
         log.write_text(json.dumps({"at": "2026-11-15", "action": "search",
                                    "query": "private fixture query", "returned": []})

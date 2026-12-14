@@ -56,6 +56,7 @@ from .constants import (
 )
 from .workspace import workspace_root
 from .indexing import rebuild
+from .skills import sync_skills
 from .feedback import (
     feedback_path,
     feedback_summary_cmd,
@@ -337,6 +338,22 @@ def positive_int(value: str) -> int:
     return number
 
 
+def non_negative_float(value: str) -> float:
+    import math
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative finite number")
+    return number
+
+
+def unit_float(value: str) -> float:
+    import math
+    number = float(value)
+    if not math.isfinite(number) or not (0.0 <= number <= 1.0):
+        raise argparse.ArgumentTypeError("must be a finite number between 0.0 and 1.0")
+    return number
+
+
 def _metrics_date(value: str) -> date:
     try:
         parsed = date.fromisoformat(value)
@@ -455,6 +472,10 @@ def main() -> int:
                           help="restrict to one exact importance level")
     p_search.add_argument("--expand", action="store_true",
                           help="include 1-hop active caused_by/depends_on neighbors")
+    p_search.add_argument("--min-score", type=non_negative_float, default=None,
+                          help="drop hits scoring below N (abstention cutoff)")
+    p_search.add_argument("--min-coverage", type=unit_float, default=None,
+                          help="drop hits matching fewer than R (0..1) of query terms")
     p_search.add_argument("--budget", type=positive_int, default=None,
                           help="optional approximate output token budget")
     p_search.add_argument("--json", dest="json_output", action="store_true",
@@ -484,6 +505,26 @@ def main() -> int:
     p_backlinks.add_argument("id")
     p_backlinks.add_argument("--json", dest="json_output", action="store_true",
                              help="emit one machine-readable JSON document")
+
+    p_sync_skills = sub.add_parser(
+        "sync-skills",
+        help="safely import flat and plugin SKILL.md files into memory/ as searchable records",
+    )
+    p_sync_skills.add_argument(
+        "--source", action="append", required=True,
+        help="skill root directory to scan (supports */SKILL.md and */skills/*/SKILL.md); repeatable",
+    )
+    p_sync_skills.add_argument(
+        "--output", default="skills",
+        help="subdirectory under memory/ to write skill records (default: skills)",
+    )
+    p_sync_skills.add_argument(
+        "--trust", choices=("local", "repo"), default="local",
+        help="provenance trust tier tag attached to imported skills (default: local)",
+    )
+    p_sync_skills.add_argument("--dry-run", action="store_true", help="preview without writing files")
+    p_sync_skills.add_argument("--json", dest="json_output", action="store_true",
+                               help="emit one machine-readable JSON document")
 
     p_list = sub.add_parser("list", help="browse record metadata without a query")
     p_list.add_argument("--history", action="store_true",
@@ -780,6 +821,7 @@ def _dispatch(args, root: Path) -> int:
                       entry_type=args.entry_type, topic=args.topic,
                       json_output=args.json_output, status=args.status,
                       importance=args.importance, expand=args.expand,
+                      min_score=args.min_score, min_coverage=args.min_coverage,
                       budget=args.budget)
     if args.command == "show":
         return show(root, args.id, json_output=args.json_output, section=args.section,
@@ -791,6 +833,15 @@ def _dispatch(args, root: Path) -> int:
         )
     if args.command == "backlinks":
         return backlinks(root, args.id, args.json_output)
+    if args.command == "sync-skills":
+        return sync_skills(
+            root,
+            sources=[Path(s) for s in args.source],
+            output=args.output,
+            trust=args.trust,
+            dry_run=args.dry_run,
+            json_output=args.json_output,
+        )
     if args.command == "list":
         return list_records(root, args.history, args.limit, args.entry_type,
                             args.topic, args.collection, args.json_output, args.status,

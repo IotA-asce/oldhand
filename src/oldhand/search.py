@@ -273,12 +273,167 @@ def _search_filters_payload(
     history: bool, scope: str | None, collection: str | None,
     entry_type: str | None, topic: str | None,
     status: str | None, importance: str | None,
+    min_score: float | None = None,
+    min_coverage: float | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "history": history, "scope": scope, "collection": collection,
         "type": entry_type, "topic": topic, "status": status,
         "importance": importance,
     }
+    if min_score is not None:
+        payload["min_score"] = min_score
+    if min_coverage is not None:
+        payload["min_coverage"] = min_coverage
+    return payload
+
+
+def _render_empty_search(
+    con: Any, root: Path, query: str, history: bool,
+    scope: str | None, collection: str | None, entry_type: str | None,
+    topic: str | None, status: str | None, importance: str | None,
+    status_clause: str, collection_clause: str, type_clause: str,
+    importance_clause: str, topic_clause: str, filter_params: tuple[Any, ...],
+    exclude_expired: bool, json_output: bool, budget: int | None, log: bool,
+    min_score: float | None = None, filtered_below_min_score: int = 0,
+    min_coverage: float | None = None, filtered_below_min_coverage: int = 0,
+) -> int:
+    all_matching = con.execute(
+        f"""SELECT e.id, e.expires_at FROM entries e
+            JOIN collections c ON c.id=e.collection_id
+            WHERE 1=1 {status_clause} {collection_clause} {type_clause}
+            {importance_clause} {topic_clause}""",
+        filter_params,
+    ).fetchall()
+    if exclude_expired:
+        total = len({str(r["id"]) for r in all_matching if not is_expired(r["expires_at"])})
+    else:
+        total = len(all_matching)
+    topic_base = f"""FROM topics t
+        JOIN entry_topics et ON et.topic_id=t.id
+        JOIN entries e ON e.id=et.entry_id
+        JOIN collections c ON c.id=e.collection_id
+        WHERE 1=1 {status_clause} {collection_clause} {type_clause}
+        {importance_clause} {topic_clause}"""
+    topics = [r["topic_key"] for r in con.execute(
+        f"""SELECT t.topic_key, COUNT(DISTINCT et.entry_id) n {topic_base}
+            GROUP BY t.topic_key ORDER BY n DESC, t.topic_key LIMIT 15""",
+        filter_params,
+    ).fetchall()]
+    ntopics = con.execute(
+        f"SELECT COUNT(DISTINCT t.topic_key) n {topic_base}", filter_params
+    ).fetchone()["n"]
+    event_id = new_event_id() if log else None
+    truncated = False
+    if json_output:
+        payload: dict[str, Any] = {
+            "query": query,
+            "filters": _search_filters_payload(
+                history, scope, collection, entry_type, topic, status, importance,
+                min_score=min_score, min_coverage=min_coverage,
+            ),
+            "count": 0,
+            "searched": total,
+            "suggested_topics": topics,
+            "results": [],
+        }
+        if min_score is not None:
+            payload["filtered_below_min_score"] = filtered_below_min_score
+        if min_coverage is not None:
+            payload["filtered_below_min_coverage"] = filtered_below_min_coverage
+        if event_id is not None:
+            payload["event_id"] = event_id
+        if budget is None:
+            rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+        else:
+            payload["budget"] = budget
+            payload["truncated"] = False
+            payload["budget_exceeded"] = False
+            rendered = _finalize_budget_json(payload)
+            if token_estimate(rendered) > budget:
+                truncated = True
+                kept_topics = list(topics)
+                while kept_topics and token_estimate(rendered) > budget:
+                    kept_topics.pop()
+                    payload["suggested_topics"] = kept_topics
+                    payload["truncated"] = True
+                    rendered = _finalize_budget_json(payload)
+                if token_estimate(rendered) > budget:
+                    minimal_empty: dict[str, Any] = {
+                        "query": query,
+                        "count": 0,
+                        "searched": total,
+                        "results": [],
+                        "budget": budget,
+                        "truncated": True,
+                        "budget_exceeded": False,
+                        "notice": "Suggested topics omitted to stay within --budget.",
+                    }
+                    if min_score is not None:
+                        minimal_empty["filtered_below_min_score"] = filtered_below_min_score
+                    if min_coverage is not None:
+                        minimal_empty["filtered_below_min_coverage"] = filtered_below_min_coverage
+                    if event_id is not None:
+                        minimal_empty["event_id"] = event_id
+                    rendered = _finalize_budget_json(minimal_empty)
+                    if token_estimate(rendered) > budget:
+                        minimal_empty["budget_exceeded"] = True
+                        rendered = _finalize_budget_json(minimal_empty)
+        print(rendered)
+    else:
+        reasons: list[str] = []
+        if min_score is not None and filtered_below_min_score > 0:
+            reasons.append(f"{filtered_below_min_score} below min-score {min_score:g}")
+        if min_coverage is not None and filtered_below_min_coverage > 0:
+            reasons.append(f"{filtered_below_min_coverage} below min-coverage {min_coverage:g}")
+        if reasons:
+            header = f"No matching records ({', '.join(reasons)}). Searched {total} record(s)."
+        else:
+            header = f"No matching record. Searched {total} record(s)."
+        lines = [header]
+        if topics:
+            more = f", +{ntopics - len(topics)} more" if ntopics > len(topics) else ""
+            lines.append(f"Busiest topics: {', '.join(topics)}{more}")
+            lines.append("If the answer should exist, retry using the archive's own terms.")
+        rendered = "\n".join(lines)
+        if budget is not None and token_estimate(rendered) > budget:
+            truncated = True
+            trimmed_topics = list(topics)
+            while trimmed_topics:
+                trimmed_topics.pop()
+                candidate_lines = [header]
+                if trimmed_topics:
+                    candidate_lines.append(f"Busiest topics: {', '.join(trimmed_topics)}")
+                candidate_lines.append(
+                    f"[TRUNCATED: omitted remaining suggested topics to fit ~{budget} token budget]"
+                )
+                candidate = "\n".join(candidate_lines)
+                if token_estimate(candidate) <= budget:
+                    rendered = candidate
+                    break
+            else:
+                minimal_text = (
+                    f"{header}\n"
+                    f"[TRUNCATED: omitted topics within ~{budget} token budget]"
+                )
+                if token_estimate(minimal_text) <= budget:
+                    rendered = minimal_text
+                else:
+                    rendered = (
+                        f"{header}\n"
+                        f"[BUDGET EXCEEDED: budget ~{budget} tokens]"
+                    )
+        print(rendered)
+    if log:
+        log_retrieval(
+            root, "search", query, [],
+            event_id=event_id,
+            output_tokens=token_estimate(rendered),
+            budget=budget,
+            truncated=truncated,
+            partial=False,
+        )
+    return 0
 
 
 def _render_search_text_item(
@@ -320,7 +475,8 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
            entry_type: str | None = None, topic: str | None = None,
            json_output: bool = False, status: str | None = None,
            importance: str | None = None, expand: bool = False,
-           budget: int | None = None) -> int:
+           budget: int | None = None, min_score: float | None = None,
+           min_coverage: float | None = None) -> int:
     """Ranked search. `log=False` for internal callers.
 
     The retrieval log answers which records real work retrieves. `doctor` and
@@ -402,133 +558,14 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
             rows = [r for r in rows if not is_expired(r["expires_at"])]
 
         if not rows:
-            # An empty result must not read like "this knowledge does not
-            # exist". Say how much was actually searched and what vocabulary
-            # the archive uses, so the agent can tell a real absence from a
-            # wording miss and retry with the archive's own terms.
-            all_matching = con.execute(
-                f"""SELECT e.id, e.expires_at FROM entries e
-                    JOIN collections c ON c.id=e.collection_id
-                    WHERE 1=1 {status_clause} {collection_clause} {type_clause}
-                    {importance_clause} {topic_clause}""",
-                tuple(params[1:]),
-            ).fetchall()
-            if exclude_expired:
-                active_ids = {str(r["id"]) for r in all_matching if not is_expired(r["expires_at"])}
-                total = len(active_ids)
-            else:
-                total = len(all_matching)
-            # Busiest topics first, not alphabetical: the point is to show the
-            # vocabulary the archive actually uses, and the first 15 by
-            # alphabet are a random sample of it.
-            topic_base = f"""FROM topics t
-                JOIN entry_topics et ON et.topic_id=t.id
-                JOIN entries e ON e.id=et.entry_id
-                JOIN collections c ON c.id=e.collection_id
-                WHERE 1=1 {status_clause} {collection_clause} {type_clause}
-                {importance_clause} {topic_clause}"""
-            filter_params = tuple(params[1:])
-            topics = [r["topic_key"] for r in con.execute(
-                f"""SELECT t.topic_key, COUNT(DISTINCT et.entry_id) n {topic_base}
-                    GROUP BY t.topic_key ORDER BY n DESC, t.topic_key LIMIT 15""",
-                filter_params,
-            ).fetchall()]
-            ntopics = con.execute(
-                f"SELECT COUNT(DISTINCT t.topic_key) n {topic_base}", filter_params
-            ).fetchone()["n"]
-            event_id = new_event_id() if log else None
-            truncated = False
-            if json_output:
-                payload: dict[str, Any] = {
-                    "query": query,
-                    "filters": _search_filters_payload(
-                        history, scope, collection, entry_type, topic, status, importance
-                    ),
-                    "count": 0,
-                    "searched": total,
-                    "suggested_topics": topics,
-                    "results": [],
-                }
-                if event_id is not None:
-                    payload["event_id"] = event_id
-                if budget is None:
-                    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
-                else:
-                    payload["budget"] = budget
-                    payload["truncated"] = False
-                    payload["budget_exceeded"] = False
-                    rendered = _finalize_budget_json(payload)
-                    if token_estimate(rendered) > budget:
-                        truncated = True
-                        kept_topics = list(topics)
-                        while kept_topics and token_estimate(rendered) > budget:
-                            kept_topics.pop()
-                            payload["suggested_topics"] = kept_topics
-                            payload["truncated"] = True
-                            rendered = _finalize_budget_json(payload)
-                        if token_estimate(rendered) > budget:
-                            minimal_empty: dict[str, Any] = {
-                                "query": query,
-                                "count": 0,
-                                "searched": total,
-                                "results": [],
-                                "budget": budget,
-                                "truncated": True,
-                                "budget_exceeded": False,
-                                "notice": "Suggested topics omitted to stay within --budget.",
-                            }
-                            if event_id is not None:
-                                minimal_empty["event_id"] = event_id
-                            rendered = _finalize_budget_json(minimal_empty)
-                            if token_estimate(rendered) > budget:
-                                minimal_empty["budget_exceeded"] = True
-                                rendered = _finalize_budget_json(minimal_empty)
-                print(rendered)
-            else:
-                lines = [f"No matching record. Searched {total} record(s)."]
-                if topics:
-                    more = f", +{ntopics - len(topics)} more" if ntopics > len(topics) else ""
-                    lines.append(f"Busiest topics: {', '.join(topics)}{more}")
-                    lines.append("If the answer should exist, retry using the archive's own terms.")
-                rendered = "\n".join(lines)
-                if budget is not None and token_estimate(rendered) > budget:
-                    truncated = True
-                    trimmed_topics = list(topics)
-                    while trimmed_topics:
-                        trimmed_topics.pop()
-                        candidate_lines = [f"No matching record. Searched {total} record(s)."]
-                        if trimmed_topics:
-                            candidate_lines.append(f"Busiest topics: {', '.join(trimmed_topics)}")
-                        candidate_lines.append(
-                            f"[TRUNCATED: omitted remaining suggested topics to fit ~{budget} token budget]"
-                        )
-                        candidate = "\n".join(candidate_lines)
-                        if token_estimate(candidate) <= budget:
-                            rendered = candidate
-                            break
-                    else:
-                        minimal_text = (
-                            f"No matching record. Searched {total} record(s).\n"
-                            f"[TRUNCATED: omitted topics within ~{budget} token budget]"
-                        )
-                        if token_estimate(minimal_text) <= budget:
-                            rendered = minimal_text
-                        else:
-                            rendered = (
-                                f"No matching record. Searched {total} record(s).\n"
-                                f"[BUDGET EXCEEDED: budget ~{budget} tokens]"
-                            )
-                print(rendered)
-            if log:
-                log_retrieval(
-                    root, "search", query, [],
-                    event_id=event_id,
-                    output_tokens=token_estimate(rendered),
-                    budget=budget,
-                    truncated=truncated,
-                    partial=False,
-                )
-            return 0
+            return _render_empty_search(
+                con, root, query, history, scope, collection,
+                entry_type, topic, status, importance,
+                status_clause, collection_clause, type_clause,
+                importance_clause, topic_clause, tuple(params[1:]),
+                exclude_expired, json_output, budget, log,
+                min_score=min_score, min_coverage=min_coverage,
+            )
 
         # Saturation transform over raw BM25 strength (-bm25 > 0) paired with
         # query-term coordination and bounded exact phrase/identifier match boost
@@ -536,7 +573,7 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
         phrases, exact_idents = _extract_query_signals(query)
         ident_set = set(exact_idents)
         atomic_qwords = {w for w in qwords if w not in ident_set} or set(qwords)
-        ranked = []
+        ranked_with_cov: list[tuple[float, bool, Any, float]] = []
         for row in rows:
             strength = max(0.0, -float(row["bm"]))
             raw_text_score = (
@@ -582,7 +619,7 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 row["importance"] == "critical"
                 or (row["risk"] == "critical" and row["durability"] == "invariant")
             )
-            ranked.append((score, hard, row))
+            ranked_with_cov.append((score, hard, row, coverage))
 
         # Collapse to one entry per record only now that scores exist. A record
         # can be indexed both whole and by section, and those two rows do not
@@ -591,13 +628,39 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
         # section merely tied it, and the record then paid a penalty it had not
         # earned. On tied bm25 values that choice came down to SQLite row
         # order, so a record could fall out of the results on a coin flip.
-        best: dict[str, tuple] = {}
-        for item in ranked:
+        best: dict[str, tuple[float, bool, Any, float]] = {}
+        for item in ranked_with_cov:
             rid = str(item[2]["id"])
             if rid not in best or item[0] > best[rid][0]:
                 best[rid] = item
-        ranked = list(best.values())
-        ranked.sort(key=lambda x: (-x[0], x[2]["title"].lower()))
+        collapsed = sorted(best.values(), key=lambda x: (-x[0], x[2]["title"].lower()))
+        coverage_by_id = {str(item[2]["id"]): item[3] for item in collapsed}
+        ranked = [(item[0], item[1], item[2]) for item in collapsed]
+
+        filtered_below_min_score = 0
+        filtered_below_min_coverage = 0
+        if min_score is not None:
+            filtered_below_min_score = sum(1 for item in ranked if item[0] < min_score)
+            ranked = [item for item in ranked if item[0] >= min_score]
+        if min_coverage is not None:
+            filtered_below_min_coverage = sum(
+                1 for item in ranked if coverage_by_id[str(item[2]["id"])] < min_coverage
+            )
+            ranked = [
+                item for item in ranked if coverage_by_id[str(item[2]["id"])] >= min_coverage
+            ]
+        if (min_score is not None or min_coverage is not None) and not ranked:
+            return _render_empty_search(
+                con, root, query, history, scope, collection,
+                entry_type, topic, status, importance,
+                status_clause, collection_clause, type_clause,
+                importance_clause, topic_clause, tuple(params[1:]),
+                exclude_expired, json_output, budget, log,
+                min_score=min_score,
+                filtered_below_min_score=filtered_below_min_score,
+                min_coverage=min_coverage,
+                filtered_below_min_coverage=filtered_below_min_coverage,
+            )
 
         expanded_entries: list[tuple[float, bool, Any, dict[str, str] | None]] = [
             (score, hard, r, None) for score, hard, r in ranked
@@ -640,7 +703,9 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                     "expired": bool(is_expired(r["expires_at"])),
                     "topics": topics, "collection": r["collection_name"],
                     "path": location, "token_estimate": r["token_estimate"],
-                    "score": round(score, 2), "critical": hard,
+                    "score": round(score, 2),
+                    "coverage": round(coverage_by_id.get(str(r["id"]), 0.0), 3),
+                    "critical": hard,
                     "contradictions": contradictions,
                     "related_context": related_context,
                     "summary": " ".join(str(r["summary"]).split()),
@@ -650,7 +715,8 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 all_results.append(entry_payload)
 
             filters_payload = _search_filters_payload(
-                history, scope, collection, entry_type, topic, status, importance
+                history, scope, collection, entry_type, topic, status, importance,
+                min_score=min_score, min_coverage=min_coverage,
             )
             if budget is None:
                 payload = {
@@ -659,6 +725,10 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                     "count": len(all_results),
                     "results": all_results,
                 }
+                if min_score is not None:
+                    payload["filtered_below_min_score"] = filtered_below_min_score
+                if min_coverage is not None:
+                    payload["filtered_below_min_coverage"] = filtered_below_min_coverage
                 if event_id is not None:
                     payload["event_id"] = event_id
                 rendered = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -678,6 +748,10 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                         "omitted_results": omitted,
                         "results": cand_items,
                     }
+                    if min_score is not None:
+                        cand_payload["filtered_below_min_score"] = filtered_below_min_score
+                    if min_coverage is not None:
+                        cand_payload["filtered_below_min_coverage"] = filtered_below_min_coverage
                     if event_id is not None:
                         cand_payload["event_id"] = event_id
                     cand_rendered = _finalize_budget_json(cand_payload)

@@ -32,10 +32,11 @@ oldhand validate [--json]
 oldhand rebuild [--strict]
 oldhand search "query"
 oldhand search --history "query"
-oldhand search "query" --collection <name> --scope <scope> --type <type> --topic <topic> --status <status> --importance <level> --limit N [--expand] [--budget N] [--json]
+oldhand search "query" --collection <name> --scope <scope> --type <type> --topic <topic> --status <status> --importance <level> --limit N [--expand] [--min-score N] [--min-coverage R] [--budget N] [--json]
 oldhand show <id> [--section HEADING] [--budget N] [--json]
 oldhand context (--files <path>... | --git-diff) [--limit N] [--collection <name>] [--expand] [--json]
 oldhand backlinks <id> [--json]
+oldhand sync-skills --source <dir>... [--output skills] [--trust local|repo] [--dry-run] [--json]
 oldhand list [--history] [--type <type>] [--topic <topic>] [--status <status>] [--importance <level>] [--collection <name>] [--limit N] [--json]
 oldhand topics [--collection <name>] [--limit N] [--json]
 oldhand collections [--json]
