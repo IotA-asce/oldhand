@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,8 @@ class SearchMinScoreTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
         return subprocess.run(
             [
                 sys.executable,
@@ -105,7 +108,7 @@ class SearchMinScoreTests(unittest.TestCase):
                 *args,
             ],
             cwd=str(ROOT),
-            env={"PYTHONPATH": str(SRC), "PATH": ""},
+            env=env,
             text=True,
             capture_output=True,
             check=False,

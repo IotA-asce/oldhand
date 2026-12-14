@@ -27,6 +27,8 @@ class SkillsAndHygieneTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
         return subprocess.run(
             [
                 sys.executable,
@@ -37,7 +39,7 @@ class SkillsAndHygieneTests(unittest.TestCase):
                 *args,
             ],
             cwd=str(ROOT),
-            env={"PYTHONPATH": str(SRC), "PATH": ""},
+            env=env,
             text=True,
             capture_output=True,
             check=False,
