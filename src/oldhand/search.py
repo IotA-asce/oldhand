@@ -98,6 +98,44 @@ def _extract_query_signals(raw_query: str) -> tuple[list[str], list[str]]:
     return phrases, exact_idents
 
 
+def _extract_strict_phrases(raw_query: str) -> list[str]:
+    """Extract double-quoted phrases (1+ words), or full normalized query if none quoted."""
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for raw_phrase in re.findall(r'"([^"]+)"', raw_query):
+        norm = " ".join(raw_phrase.strip().lower().split())
+        if norm and norm not in seen:
+            seen.add(norm)
+            phrases.append(norm)
+    if not phrases:
+        fallback = " ".join(raw_query.strip().lower().split())
+        if fallback:
+            phrases.append(fallback)
+    return phrases
+
+
+def _phrase_in_segment(phrase: str, segment: str) -> bool:
+    """Case-insensitive whitespace-normalized phrase match respecting word boundaries."""
+    norm_seg = " ".join(segment.lower().split())
+    if not norm_seg:
+        return False
+    prefix = r"(?<!\w)" if phrase[0].isalnum() or phrase[0] == "_" else ""
+    suffix = r"(?!\w)" if phrase[-1].isalnum() or phrase[-1] == "_" else ""
+    return re.search(prefix + re.escape(phrase) + suffix, norm_seg) is not None
+
+
+def _row_matches_strict_phrases(row: Any, phrases: list[str]) -> bool:
+    """Require every phrase to match within a single field or heading-bounded section."""
+    segments: list[str] = [str(row["title"]), str(row["summary"])]
+    body = str(row["body"])
+    # Split on markdown headings so phrases cannot span separate sections.
+    for part in re.split(r"(?m)^#{1,6}\s+", body):
+        stripped = part.strip()
+        if stripped:
+            segments.append(stripped)
+    return all(any(_phrase_in_segment(p, seg) for seg in segments) for p in phrases)
+
+
 def _term_stem_key(word: str) -> str:
     """Lightweight deterministic stem key for query-term coverage scoring."""
     w = word.lower()
@@ -489,7 +527,8 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
            importance: str | None = None, expand: bool = False,
            budget: int | None = None, min_score: float | None = None,
            min_coverage: float | None = None,
-           profile: str | None = None) -> int:
+           profile: str | None = None,
+           strict_phrase: bool = False) -> int:
     """Ranked search. `log=False` for internal callers.
 
     The retrieval log answers which records real work retrieves. `doctor` and
@@ -576,6 +615,9 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
         exclude_expired = not history and not status
         if exclude_expired:
             rows = [r for r in rows if not is_expired(r["expires_at"])]
+        if strict_phrase:
+            strict_phrases = _extract_strict_phrases(query)
+            rows = [r for r in rows if _row_matches_strict_phrases(r, strict_phrases)]
 
         if not rows:
             return _render_empty_search(
