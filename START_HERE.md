@@ -11,27 +11,15 @@ comes up, and retires it when it stops being true.
 ## Five minutes
 
 ```bash
-python -m pip install -r requirements.txt
-python src/oldhand/cli.py rebuild
-python src/oldhand/cli.py search "my consumer test passed but nothing ran"
+python -m pip install oldhand==0.9.0b1
+oldhand --root examples/sample-project rebuild
+oldhand --root examples/sample-project search "config defaults" --min-coverage 0.5
 ```
 
-The last command finds a record whose title shares almost no words with the
-question. That is the whole product.
-
-Then make it a real command, because every example below reads `oldhand <verb>`:
-
-```bash
-python tools/install.py /path/to/your/archive
-```
-
-That puts a `oldhand` launcher on your PATH and sets `OLDHAND_ROOT` to your archive,
-so you never type either path again. It is reversible with `--uninstall` and
-touches nothing else. See `INSTALL.md` for the manual equivalent, and for why
-the short command matters more than it sounds: the gap between `oldhand search`
-and a forty-character invocation is most of what decides whether anyone
-searches on a hunch, and searching on a hunch is the behaviour the whole
-system depends on.
+Run these examples from the repository root. The synthetic record explains
+why staging must supply a complete configuration. Use `oldhand init PATH`
+for a fresh archive and set `OLDHAND_ROOT` to its path. See [installation
+options](INSTALL.md) for the source launcher.
 
 ---
 
@@ -45,9 +33,13 @@ system depends on.
 | Current system truth | `documentation/` | how does it work today |
 | What actually changed | Git, CI, tickets | which commit, which build |
 
-Only the third is Oldhand's. The separation is the point: documentation goes
-stale because it describes a moving target; memory does not, because it
-describes what was learned.
+Oldhand also stores discovery runs in `experience/runs/` and feedback in
+`feedback/`. The SQLite index is rebuildable. Local session logs and pending
+proposals cannot be reconstructed from Markdown alone.
+
+Procedures can go stale. Give each a concrete `## Verification` section and
+use `oldhand dream-status` to check readiness for review. See the
+[CLI reference](docs/CLI_SPEC.md) for optional project hooks and skill import.
 
 ## The gate
 

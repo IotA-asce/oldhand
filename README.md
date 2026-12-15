@@ -39,6 +39,19 @@ rerunning an agent or evaluator. Delete `.oldhand/`; the source survives.
 > The point is not to remember everything. It is to stop paying twice for what
 > mattered.
 
+## What changed in 0.9.0b1
+
+- **Choose when search should return nothing.** Use `--min-coverage 0.75` for
+  query-term overlap or `--min-score` for a ranking floor. Inspect per-hit
+  coverage with `--json`. Neither signal measures factual correctness.
+- **Find skills alongside decisions.** Preview `oldhand sync-skills --source ./skills --trust repo --dry-run`
+  before importing. Review the generated Markdown and source paths before sharing.
+- **Check operational guidance.** Validation warns about possible secrets,
+  suspicious skill or procedure text and missing procedure verification.
+  AutoDream flags stale procedures for review.
+
+![Synthetic CLI excerpts showing filtered search, a completed run and score-greedy replay](https://raw.githubusercontent.com/IotA-asce/oldhand/main/docs/img/cli-tour.svg)
+
 ## Why Oldhand exists
 
 Agents work inside bounded sessions. When the window closes, the most valuable
@@ -87,7 +100,7 @@ or network connection for core use. See
 Point your agent at the archive, then make the first memory:
 
 ```bash
-oldhand setup claude          # also: antigravity, codex, cursor, opencode (add --active for hooks + AutoDream)
+oldhand setup claude          # also: antigravity, codex, cursor, opencode (active wiring varies by harness)
 
 oldhand new \
   --id config-replacement-semantics \
@@ -233,6 +246,8 @@ temporary notes stay `current` forever. Starting in `0.8.0b1`, Oldhand can run
 as an active harness companion—keeping all hook and triage logic fast,
 deterministic, and zero-LLM inside the `oldhand` binary itself.
 
+![Record maintenance, optional session hooks and gated AutoDream review](https://raw.githubusercontent.com/IotA-asce/oldhand/main/docs/img/workflow.svg)
+
 ### Active hooks during sessions
 
 `oldhand hook <session-start|post-tool|stop>` integrates directly with coding
@@ -244,7 +259,7 @@ agent lifecycle hooks without writing to retrieval metrics:
 - **`post-tool`** quietly records repo-relative file touches and tool errors into
   gitignored `.oldhand/sessions.jsonl` while ignoring outside paths and `.oldhand/`.
 - **`stop`** logs turn completion and checks the AutoDream trigger gate, honoring
-  Claude Code's `stop_hook_active` guard so turns never loop.
+  Claude Code's `stop_hook_active` guard to suppress repeat prompts. Stop does not run the sweep.
 
 ### Offline AutoDream consolidation
 
@@ -252,7 +267,7 @@ agent lifecycle hooks without writing to retrieval metrics:
 
 - Enforces cooldown, new-signal, and pending-backlog gates (`--if-due`, or
   `--force` to run immediately).
-- Sweeps nine detectors: expired records, stale `temporary` notes, singleton
+- Checks expired records, stale procedures, stale `temporary` notes, singleton
   topic-sprawl merge candidates, drifted code anchors, conflict/polarity hints,
   `compact` near-duplicates, thin summaries, unindexed missed-search evals, and
   repeated session friction or unanchored file hotspots.
@@ -343,7 +358,7 @@ oldhand setup claude --active --apply
 ```
 
 By default, `setup` prints an exact diff and writes nothing without `--apply`.
-It adds only a small, marked instruction block telling the agent to search
+Without `--active`, it adds a small, marked instruction block telling the agent to search
 before non-trivial work, never touching hooks or MCP settings, and `--undo
 --apply` removes only content Oldhand owns.
 
@@ -374,11 +389,11 @@ workspace/
 │   ├── constraints/
 │   ├── decisions/
 │   └── lessons/
-├── experience/runs/         immutable discovery trees
+├── experience/runs/         discovery trees, frozen on completion
 │   └── planner-v1.json
 ├── feedback/                durable retrieval usefulness judgments
 │   └── events.jsonl
-└── .oldhand/                disposable local machinery
+└── .oldhand/                local index, logs and proposal state
     ├── oldhand.db
     ├── retrieval.jsonl
     ├── sessions.jsonl
@@ -462,7 +477,7 @@ SQLite FTS5 candidate set
       └── unbounded critical-safety pass
       │
       ▼
-deduplicate by record → score → return summaries
+score → deduplicate by record → apply optional cutoffs → return summaries
 ```
 
 Recency has no authority. An old invariant remains authoritative until someone
@@ -476,7 +491,7 @@ and skipped so one bad note cannot take retrieval offline.
 | Begin and wire | `init`, `guide`, `setup`, `validate`, `rebuild`, `selftest` |
 | Discover | `collections`, `topics`, `list`, `stats` |
 | Retrieve | `search`, `show`, `context`, `backlinks` |
-| Create and classify | `new`, `topic`, `anchor`, `classify`, `rename` |
+| Create and classify | `new`, `sync-skills`, `topic`, `anchor`, `classify`, `rename` |
 | Connect and retire | `relate`, `unrelate`, `status`, `supersede`, `compact` |
 | Active & AutoDream | `hook`, `dream`, `dream-status`, `dream-apply`, `dream-reject` |
 | Record experience | `run-start`, `attempt-add`, `attempt-evaluate`, `run-finish` |
@@ -557,6 +572,9 @@ Oldhand refuses to mutate an archive that is already invalid.
 
 ## Privacy and measurement
 
+Active hooks can store relative paths and up to 120 characters of a tool error
+in `.oldhand/sessions.jsonl`. Inspect logs before sharing them.
+
 Search and show events remain local in `.oldhand/retrieval.jsonl`. At most one
 daily health snapshot is appended to `metrics/daily.jsonl`.
 
@@ -608,6 +626,7 @@ MIT licensed. Local by design. Made for the next mind that opens the repo.
 │   ├── experience.py          experience schema and replay logic
 │   ├── feedback.py            durable usefulness judgments and eval drafts
 │   ├── harness.py             setup --active wiring and canonical mutations
+│   ├── skills.py              on-demand skill import and provenance tags
 │   ├── indexing.py            incremental FTS5 and section indexing
 │   ├── search.py              ranking, budgets, context, doctor, and eval
 │   └── schema.sql             disposable SQLite schema

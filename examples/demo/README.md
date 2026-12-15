@@ -1,7 +1,7 @@
 # Oldhand terminal demo
 
-This directory contains the source for Oldhand's 45--60 second launch demo. It
-is deliberately a recording recipe, not a checked-in GIF: the only content it
+This directory contains the source for Oldhand's 45--60 second launch demo. The
+[recorded GIF](../../docs/img/oldhand-demo.gif) is checked in. The only content it
 shows comes from the deterministic, offline `examples/run_demo.py` scenario.
 The sample project is fictional and copied to a temporary directory before
 Oldhand indexes or searches it.
@@ -12,7 +12,7 @@ From the repository root, run:
 
 ```bash
 python3 -B examples/run_demo.py
-python3 -B -m unittest examples.test_run_demo
+python3 -B -m unittest discover -s tests -p test_run_demo.py
 ```
 
 Compare the first command's output with
@@ -22,15 +22,15 @@ and verifies that the source sample remains untouched.
 ## Record the demo
 
 Install [VHS](https://github.com/charmbracelet/vhs) on the recording machine,
-then, from the repository root, render to a temporary output file:
+then, from the repository root, render to a tracked output file:
 
 ```bash
 vhs examples/demo/oldhand-demo.tape
-open /tmp/oldhand-terminal-demo.gif
+open docs/img/oldhand-demo.gif
 ```
 
-The tape uses only standard VHS commands and writes `/tmp/oldhand-terminal-demo.gif`,
-so rendering does not add a binary artifact to the checkout. It budgets 52
+The tape uses only standard VHS commands and writes `docs/img/oldhand-demo.gif`,
+replacing the previous recording. It budgets 52
 seconds: a short setup statement, the before-and-after result, the local
 search result, and a closing frame. If the installed VHS version differs,
 confirm the tape grammar with `vhs --help` before recording.
@@ -64,7 +64,7 @@ What was ruled out, so nobody repeats these checks:
 
 ffmpeg is simply never executed, confirmed with a logging shim first on
 `PATH` that VHS never called. Installing an older ffmpeg does not help, and
-0.12.0 is the latest release, so there is nothing to upgrade to.
+This workaround describes VHS 0.12.0.
 
 `render_demo_gif.sh` therefore does the half VHS skips: it lets VHS record,
 copies the frames out of `$TMPDIR` before VHS deletes them, and encodes them

@@ -7,7 +7,7 @@ interface when the console script is not on PATH.
 ## Install
 
 ```bash
-python -m pip install --upgrade oldhand==0.8.0b1
+python -m pip install --upgrade oldhand==0.9.0b1
 ```
 
 For source development, run `python -m pip install -e .` from the checkout.
@@ -22,7 +22,7 @@ stderr; the Windows default code page may not represent memory content.
 oldhand --version
 oldhand guide [writing|vocabulary|importance|lifecycle|exclusions]
 oldhand init <path> [--json]
-oldhand setup <claude|antigravity|codex|cursor|opencode> [--active] [--apply|--undo]
+oldhand setup <claude|antigravity|codex|cursor|opencode> [--active] [--undo] [--apply]
 oldhand hook <session-start|post-tool|stop> [--harness <claude|antigravity|generic>] [--budget N] [--json]
 oldhand dream [--if-due] [--force] [--auto-apply] [--stale-days N] [--max-proposals N] [--cooldown-hours H] [--min-sessions N] [--json]
 oldhand dream-status [--json]
@@ -43,7 +43,7 @@ oldhand collections [--json]
 oldhand stats
 oldhand selftest
 oldhand usage
-oldhand new --title "..." --type <type> --importance <level> [...]
+oldhand new --title "..." --type <type> --importance <level> [--id ID] [--summary TEXT] [--knowledge TEXT] [--verification TEXT] [--topics CSV] [--anchors CSV] [--scope SCOPE] [--risk RISK] [--durability TERM] [--evidence LEVEL] [--status STATUS] [--expires-at DATE] [--collection NAME] [--dry-run] [--json]
 oldhand relate <source-id> <relation-type> <target-id>
 oldhand unrelate <source-id> <relation-type> <target-id>
 oldhand supersede <old-id> --by <replacement-id>
@@ -61,11 +61,11 @@ oldhand run-validate [<run-id>] [--json]
 oldhand runs [--status active|completed] [--json]
 oldhand run-show <run-id> [--json]
 oldhand replay <run-id> --policy <breadth|depth|score-greedy> --budget N [--workers N] [--beta-cost N] [--beta-parallel N] [--json]
-oldhand policy-compare <policy>... --budget N [--incumbent <policy>] [--holdout N] [--evaluator <name>] [--workers N] [--beta-cost N] [--beta-parallel N] [--json]
+oldhand policy-compare <policy>... --budget N [--goal maximize|minimize] [--incumbent <policy>] [--holdout N] [--evaluator <name>] [--workers N] [--beta-cost N] [--beta-parallel N] [--json]
 oldhand explore-context <query> --workers N [--history-branches N] [--per-branch N] [--json]
-oldhand run-distill <run-id> <attempt-id> --title <text> --type <type> --importance <level> --topics <csv> [--id <id>] [--dry-run] [--json]
+oldhand run-distill <run-id> <attempt-id> --title <text> --type <type> --importance <level> --topics <csv> [--summary TEXT] [--scope SCOPE] [--risk RISK] [--durability TERM] [--collection NAME] [--id <id>] [--dry-run] [--json]
 oldhand doctor [--limit N]
-oldhand conflicts
+oldhand conflicts [--threshold N]
 oldhand eval [--save <name>] [--against <name>]
 oldhand feedback <event-id|latest> --label <useful|irrelevant|stale|missed|absent> [--sufficiency <summary_sufficient|full_read_needed|unknown>] [--changed-task <yes|no|unknown>] [--judge <human|agent|unknown>] [--json]
 oldhand feedback-summary [--json]
@@ -76,6 +76,35 @@ oldhand obsidian
 
 Each has its own section below. `oldhand --help` is authoritative if this list
 and the parser ever disagree.
+
+## Search cutoffs and skill import
+
+Search scores candidate rows before collapsing them by record. It applies
+`--min-score` first, then `--min-coverage` (0 through 1) to the survivors.
+Coverage measures atomic terms present in the selected row with stemming.
+With at most one atomic term the value is 1. A section hit can therefore differ
+from a whole-record hit. Inspect `coverage`, `filtered_below_min_score` and
+`filtered_below_min_coverage` in unbudgeted JSON with both filters enabled.
+An empty result can mean candidates fell below a cutoff.
+
+```bash
+oldhand sync-skills --source ./skills --source ./plugins --trust repo --dry-run
+oldhand sync-skills --source ./skills --source ./plugins --trust repo
+oldhand validate
+```
+
+Each root is scanned for `*/SKILL.md` and `*/skills/*/SKILL.md`. Files resolving
+outside that root are skipped. First occurrence wins for duplicate names
+ignoring case. Imports write to `memory/skills/` by default and rebuild on
+changes. Check for filename collisions before writing. Trust tags (`local`
+by default or `repo`) record provenance only. Review content and embedded
+source paths before committing. This is an explicit import with no watcher.
+
+Validation checks summaries and bodies for possible credentials. Skill and
+procedure records also get phone/JID and suspicious instruction checks.
+Use topic `procedure` or a title starting with `Procedure:` and provide a
+concrete `## Verification` section. These warnings neither redact data nor
+block validation by themselves.
 
 ## Project-local harness setup
 
@@ -92,8 +121,8 @@ guidance stays on demand through `oldhand guide writing` and the other guide
 topics, rather than being inserted into every setup block. Applying setup again
 upgrades an older marked block while preserving surrounding user instructions.
 
-The command never creates hooks, MCP configuration, user-level configuration,
-credentials, or automatic command execution unless `--active` is explicitly supplied.
+Only active setup for Claude and Antigravity installs project hooks. Setup does
+not provision credentials, MCP servers or user-level configuration.
 
 - `claude` creates the dedicated `.claude/rules/oldhand.md` file when it does not
   already exist. With `--active`, it also merges project-scoped hooks into
@@ -139,7 +168,14 @@ hooks for active harness operation:
 - Stages reviewable proposals under `.oldhand/dream/proposals/` and writes
   `latest-dossier.json` and `latest-dossier.md`; deterministic safe housekeeping
   (`retire_expired`, `topic_merge`) can be applied automatically with `--auto-apply`
-  or explicitly via `oldhand dream-apply <id>` / `oldhand dream-reject <id>`.
+  or explicitly via `oldhand dream-apply <id>`. Use `dream-reject <id>` to decline.
+- Explicit application also supports stale temporary retirement and adding a draft
+  eval case. For semantic proposals, first review and perform any appropriate edits,
+  then record completion with `dream-apply <id> --mark-done`.
+- An unexpired active procedure older than `--stale-days` (default 30, based on
+  update time with creation fallback) can yield a review-only `stale_procedure`.
+  The stop hook can signal readiness. Run `dream --if-due` separately to respect
+  the gate. Plain `dream` does not require readiness.
 - `oldhand dream-status` prints gate readiness, proposal counts, and pending actions.
 
 ## Discovery experience

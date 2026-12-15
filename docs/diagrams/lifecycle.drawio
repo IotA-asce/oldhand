@@ -8,7 +8,7 @@
     <mxCell id="retrieve" value="Retrieve&#xa;search · show · JSON" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#161b22;strokeColor=#58a6ff;fontColor=#e6edf3;" vertex="1" parent="1">
       <mxGeometry x="220" y="40" width="140" height="60" as="geometry"/>
     </mxCell>
-    <mxCell id="create" value="Create&#xa;new · dry-run · JSON" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#161b22;strokeColor=#39c5cf;fontColor=#e6edf3;" vertex="1" parent="1">
+    <mxCell id="create" value="Create&#xa;new · sync-skills" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#161b22;strokeColor=#39c5cf;fontColor=#e6edf3;" vertex="1" parent="1">
       <mxGeometry x="400" y="40" width="140" height="60" as="geometry"/>
     </mxCell>
     <mxCell id="connect" value="Connect&#xa;relate · unrelate" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#161b22;strokeColor=#d29922;fontColor=#e6edf3;" vertex="1" parent="1">

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="360" viewBox="0 0 1000 360" role="img" aria-labelledby="title desc">
-<title id="title">Lore discovery replay loop</title>
-<desc id="desc">A live discovery task becomes an immutable experience trace. Lore replays that history under candidate policies, compares results under budgets and holdouts, and lets a human distill the useful outcome into durable Markdown memory.</desc>
+<title id="title">Oldhand discovery replay loop</title>
+<desc id="desc">A live discovery task becomes an immutable experience trace. Oldhand replays that history under candidate policies, compares results under budgets and holdouts, and lets a human distill the useful outcome into durable Markdown memory.</desc>
 <defs>
   <linearGradient id="glow" x1="0" x2="1"><stop offset="0" stop-color="#bc8cff" stop-opacity=".13"/><stop offset="1" stop-color="#39c5cf" stop-opacity=".08"/></linearGradient>
 </defs>
