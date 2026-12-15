@@ -9,7 +9,9 @@ import sys
 from typing import Any
 
 from .adapters import SUPPORTED_HOSTS, cross_host_recall, ingest_host_file
+from .continuation import acknowledge_continuation, inspect_receipts, prepare_continuation
 from .conv_search import search_events
+from .selector import FROZEN_SELECTOR_CONFIG, select_context
 from .conversations import (
     CONV_SCHEMA_VERSION,
     ConversationError,
@@ -119,6 +121,37 @@ def register_conv_parser(subparsers: argparse._SubParsersAction) -> None:
     p_ex.add_argument("--store-dir")
     p_ex.add_argument("--json", dest="json_output", action="store_true")
 
+    p_sl = conv_sub.add_parser("select", help="Run shadow or active bounded context selection.")
+    p_sl.add_argument("conv_id")
+    p_sl.add_argument("--query", default="")
+    p_sl.add_argument("--budget", type=int, default=FROZEN_SELECTOR_CONFIG["budget_tokens"])
+    p_sl.add_argument("--mode", default="shadow", choices=("shadow", "continue"))
+    p_sl.add_argument("--store-dir")
+    p_sl.add_argument("--json", dest="json_output", action="store_true")
+
+    p_ct = conv_sub.add_parser("continue", help="Prepare a verified Path C continuation brief.")
+    p_ct.add_argument("conv_id")
+    p_ct.add_argument("--dest-host", required=True, choices=SUPPORTED_HOSTS)
+    p_ct.add_argument("--query", default="")
+    p_ct.add_argument("--progress", default="")
+    p_ct.add_argument("--budget", type=int, default=FROZEN_SELECTOR_CONFIG["budget_tokens"])
+    p_ct.add_argument("--store-dir")
+    p_ct.add_argument("--json", dest="json_output", action="store_true")
+
+    p_ak = conv_sub.add_parser("ack", help="Acknowledge a continuation checkpoint on destination host.")
+    p_ak.add_argument("checkpoint_id")
+    p_ak.add_argument("--dest-host", required=True, choices=SUPPORTED_HOSTS)
+    p_ak.add_argument("--dest-session-id", required=True)
+    p_ak.add_argument("--expected-revision", type=int, required=True)
+    p_ak.add_argument("--store-dir")
+    p_ak.add_argument("--json", dest="json_output", action="store_true")
+
+    p_is = conv_sub.add_parser("inspect", help="Inspect context selection and continuation receipts.")
+    p_is.add_argument("--conv-id")
+    p_is.add_argument("--limit", type=int, default=10)
+    p_is.add_argument("--store-dir")
+    p_is.add_argument("--json", dest="json_output", action="store_true")
+
 
 def dispatch_conv(args: argparse.Namespace, root: Path) -> int:
     json_out = bool(getattr(args, "json_output", False))
@@ -205,6 +238,33 @@ def dispatch_conv(args: argparse.Namespace, root: Path) -> int:
             return 0
         if cmd == "export":
             res = export_scope(scope["scope_id"], args.out_path, store_dir=store_dir)
+            _emit(res, json_out)
+            return 0
+        if cmd == "select":
+            res = select_context(
+                args.conv_id, scope["scope_id"], query=args.query,
+                budget_tokens=args.budget, mode=args.mode, store_dir=store_dir,
+            )
+            _emit(res, json_out)
+            return 0
+        if cmd == "continue":
+            res = prepare_continuation(
+                args.conv_id, scope["scope_id"], dest_host=args.dest_host,
+                query=args.query, repo_root=root, task_progress=args.progress,
+                budget_tokens=args.budget, store_dir=store_dir,
+            )
+            _emit(res, json_out)
+            return 0
+        if cmd == "ack":
+            res = acknowledge_continuation(
+                args.checkpoint_id, scope["scope_id"], dest_host=args.dest_host,
+                dest_session_id=args.dest_session_id, expected_revision=args.expected_revision,
+                store_dir=store_dir,
+            )
+            _emit(res, json_out)
+            return 0
+        if cmd == "inspect":
+            res = {"receipts": inspect_receipts(scope["scope_id"], conv_id=args.conv_id, limit=args.limit, store_dir=store_dir)}
             _emit(res, json_out)
             return 0
         return 2
