@@ -101,6 +101,7 @@ from .analysis import (
     validate_cmd,
 )
 from .authoring import init_archive
+from .conv_cli import dispatch_conv, register_conv_parser
 from .harness import (
     classify_record,
     compact_records,
@@ -752,6 +753,8 @@ def main() -> int:
     p_distill.add_argument("--dry-run", action="store_true")
     p_distill.add_argument("--json", dest="json_output", action="store_true")
 
+    register_conv_parser(sub)
+
     args = parser.parse_args()
     if args.command == "metrics":
         if (args.since is None) != (args.until is None):
@@ -767,7 +770,7 @@ def main() -> int:
     root = workspace_root(args.root)
     # `setup` must be a true preview by default; recording daily metrics would
     # make its dry-run mutate the archive.
-    if args.command in (None, "selftest", "setup", "hook"):
+    if args.command in (None, "selftest", "setup", "hook", "conv"):
         return _dispatch(args, root)
     # Record once the command has returned - including a nonzero return or an
     # exception - so today's upsert observes its final archive and log state.
@@ -941,6 +944,8 @@ def _dispatch(args, root: Path) -> int:
                                args.json_output)
     if args.command == "run-distill":
         return distill_run(root, args)
+    if args.command == "conv":
+        return dispatch_conv(args, root)
     return 2
 
 
