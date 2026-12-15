@@ -482,6 +482,8 @@ def main() -> int:
                           help="optional approximate output token budget")
     p_search.add_argument("--profile", choices=["default", "legacy"], default=None,
                           help="retrieval profile (default or v0.6.0b1-compatible legacy)")
+    p_search.add_argument("--strict-phrase", action="store_true",
+                          help="require exact contiguous phrase match within a field or section")
     p_search.add_argument("--json", dest="json_output", action="store_true",
                           help="emit one machine-readable JSON document")
 
@@ -826,7 +828,8 @@ def _dispatch(args, root: Path) -> int:
                       json_output=args.json_output, status=args.status,
                       importance=args.importance, expand=args.expand,
                       min_score=args.min_score, min_coverage=args.min_coverage,
-                      budget=args.budget, profile=args.profile)
+                      budget=args.budget, profile=args.profile,
+                      strict_phrase=args.strict_phrase)
     if args.command == "show":
         return show(root, args.id, json_output=args.json_output, section=args.section,
                     budget=args.budget)
