@@ -8,6 +8,15 @@ released versions.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in private conversation archive (`oldhand conv`) with canonical JSONL event logs, disposable FTS5 `index.db`, pre-persistence secret redaction, scope isolation, replay deduplication, fork ancestry, and complete erasure (`forget`/`purge`) with anti-resurrection tombstones (`src/oldhand/conversations.py`, `src/oldhand/conv_cli.py`).
+- Host transcript normalizers and destination-gated cross-host recall for Antigravity (`agy`), Codex (`codex`), and Claude Code (`claude`) with explicit `CoverageGap` detection (`src/oldhand/adapters.py`).
+- Timeline, exact verbatim quote, identifier, speaker, timezone-aware relative chronology, ordinal, and ambiguity-aware search (`src/oldhand/conv_search.py`).
+- Active state tracking (decisions, supersession chains, explicit prohibitions, pending work, revocations) and bounded context selector (`12k` frozen preset, shadow receipts, rollover cooldown) (`src/oldhand/selector.py`).
+- Path C continuation protocol (`prepare_continuation`, `acknowledge_continuation`, `inspect_receipts`) with SHA-256 checkpoints, open-tool reconciliation, and stale-revision protection (`src/oldhand/continuation.py`).
+- Held-out qualification suite (`benchmarks/conv_qualification.py`) and 100,000-event local overhead benchmark (`benchmarks/conv_stress_100k.py`), plus [docs/CONVERSATIONAL_MEMORY.md](docs/CONVERSATIONAL_MEMORY.md).
+
 ## [0.9.0b1] - 2026-12-14
 
 ### Added
