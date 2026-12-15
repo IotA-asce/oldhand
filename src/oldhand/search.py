@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from .constants import (
+    BM25_MINMAX_BLEND,
     BM25_SATURATION_K,
     DURABILITY_BOOST,
     EVIDENCE_BOOST,
@@ -44,6 +45,7 @@ from .indexing import (
     find_recent_search_event,
     log_retrieval,
     new_event_id,
+    resolve_retrieval_profile,
     token_estimate,
     warn_index_state,
 )
@@ -96,6 +98,44 @@ def _extract_query_signals(raw_query: str) -> tuple[list[str], list[str]]:
     return phrases, exact_idents
 
 
+def _extract_strict_phrases(raw_query: str) -> list[str]:
+    """Extract double-quoted phrases (1+ words), or full normalized query if none quoted."""
+    phrases: list[str] = []
+    seen: set[str] = set()
+    for raw_phrase in re.findall(r'"([^"]+)"', raw_query):
+        norm = " ".join(raw_phrase.strip().lower().split())
+        if norm and norm not in seen:
+            seen.add(norm)
+            phrases.append(norm)
+    if not phrases:
+        fallback = " ".join(raw_query.strip().lower().split())
+        if fallback:
+            phrases.append(fallback)
+    return phrases
+
+
+def _phrase_in_segment(phrase: str, segment: str) -> bool:
+    """Case-insensitive whitespace-normalized phrase match respecting word boundaries."""
+    norm_seg = " ".join(segment.lower().split())
+    if not norm_seg:
+        return False
+    prefix = r"(?<!\w)" if phrase[0].isalnum() or phrase[0] == "_" else ""
+    suffix = r"(?!\w)" if phrase[-1].isalnum() or phrase[-1] == "_" else ""
+    return re.search(prefix + re.escape(phrase) + suffix, norm_seg) is not None
+
+
+def _row_matches_strict_phrases(row: Any, phrases: list[str]) -> bool:
+    """Require every phrase to match within a single field or heading-bounded section."""
+    segments: list[str] = [str(row["title"]), str(row["summary"])]
+    body = str(row["body"])
+    # Split on markdown headings so phrases cannot span separate sections.
+    for part in re.split(r"(?m)^#{1,6}\s+", body):
+        stripped = part.strip()
+        if stripped:
+            segments.append(stripped)
+    return all(any(_phrase_in_segment(p, seg) for seg in segments) for p in phrases)
+
+
 def _term_stem_key(word: str) -> str:
     """Lightweight deterministic stem key for query-term coverage scoring."""
     w = word.lower()
@@ -140,6 +180,16 @@ def _row_term_coverage(row: Any, atomic_qwords: set[str], from_section: bool) ->
         ):
             hits += 1
     return hits / len(atomic_qwords)
+
+
+def legacy_fts_query(text: str) -> tuple[str, set[str]]:
+    """v0.6.0b1-compatible FTS5 query builder (no stopwords, no identifier expansion)."""
+    words = QUERY_WORD_RE.findall(text.lower())
+    words = [w for w in words if len(w) > 1]
+    if not words:
+        raise ValueError("query contains no searchable terms")
+    escaped = [f'"{w.replace(chr(34), "")}"' for w in words]
+    return " OR ".join(escaped), set(words)
 
 
 def fts_query(text: str) -> tuple[str, set[str]]:
@@ -476,18 +526,27 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
            json_output: bool = False, status: str | None = None,
            importance: str | None = None, expand: bool = False,
            budget: int | None = None, min_score: float | None = None,
-           min_coverage: float | None = None) -> int:
+           min_coverage: float | None = None,
+           profile: str | None = None,
+           strict_phrase: bool = False) -> int:
     """Ranked search. `log=False` for internal callers.
 
     The retrieval log answers which records real work retrieves. `doctor` and
     `eval` issue hundreds of searches between them, and recording those would
     bury genuine traffic under tooling and make `oldhand usage` measure itself.
     """
-    con = ensure_db(root)
+    requested_profile = resolve_retrieval_profile(profile, default_if_unset=None)
+    con = ensure_db(root, profile=requested_profile)
+    resolved_profile = requested_profile or con.execute(
+        "SELECT value FROM index_meta WHERE key='retrieval_profile'"
+    ).fetchone()
+    if not isinstance(resolved_profile, str):
+        resolved_profile = str(resolved_profile["value"]) if resolved_profile else "default"
+    is_legacy = resolved_profile == "legacy"
     try:
         warn_index_state(root, con)
         try:
-            fq, qwords = fts_query(query)
+            fq, qwords = legacy_fts_query(query) if is_legacy else fts_query(query)
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 2
@@ -556,6 +615,9 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
         exclude_expired = not history and not status
         if exclude_expired:
             rows = [r for r in rows if not is_expired(r["expires_at"])]
+        if strict_phrase:
+            strict_phrases = _extract_strict_phrases(query)
+            rows = [r for r in rows if _row_matches_strict_phrases(r, strict_phrases)]
 
         if not rows:
             return _render_empty_search(
@@ -574,52 +636,99 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
         ident_set = set(exact_idents)
         atomic_qwords = {w for w in qwords if w not in ident_set} or set(qwords)
         ranked_with_cov: list[tuple[float, bool, Any, float]] = []
-        for row in rows:
-            strength = max(0.0, -float(row["bm"]))
-            raw_text_score = (
-                TEXT_WEIGHT * (strength / (strength + BM25_SATURATION_K))
-                if strength > 0
-                else 0.0
-            )
-            topics = {x.lower() for x in str(row["fts_topics"]).split()}
-            from_section = SECTION_MARKER in topics
-            topics.discard(SECTION_MARKER)
-            coverage = _row_term_coverage(row, atomic_qwords, from_section)
-            coord = QUERY_COORD_FLOOR + (1.0 - QUERY_COORD_FLOOR) * coverage
-            text_score = raw_text_score * coord
-            if phrases or exact_idents:
-                if from_section:
-                    haystack = f"{row['fts_summary']}\n{row['fts_body']}".lower()
-                else:
-                    haystack = f"{row['title']}\n{row['summary']}\n{row['body']}".lower()
-                exact_hits = sum(1 for p in phrases if p in haystack) + sum(
-                    1 for ident in exact_idents if ident in haystack
+        if is_legacy:
+            # v0.6.0b1 min-max normalization over raw bm25 strengths without
+            # saturation, coordination penalty, or exact-match boost.
+            strengths = [-float(r["bm"]) for r in rows]
+            lo, hi = min(strengths), max(strengths)
+            span = hi - lo
+            for row, strength in zip(rows, strengths):
+                text_score = TEXT_WEIGHT if span <= 0 else TEXT_WEIGHT * (strength - lo) / span
+                topics = {x.lower() for x in str(row["fts_topics"]).split()}
+                from_section = SECTION_MARKER in topics
+                topics.discard(SECTION_MARKER)
+                coverage = (
+                    _row_term_coverage(row, atomic_qwords, from_section)
+                    if min_coverage is not None
+                    else 1.0
                 )
-                if exact_hits:
-                    text_score = min(TEXT_WEIGHT, text_score + EXACT_MATCH_BOOST)
-            topic_bonus = min(TOPIC_BOOST_CAP, len(qwords & topics) * TOPIC_BOOST_PER_HIT)
-            score = (
-                text_score
-                + topic_bonus
-                + IMPORTANCE_BOOST[row["importance"]]
-                + RISK_BOOST[row["risk"]]
-                + DURABILITY_BOOST[row["durability"]]
-                + STATUS_BOOST[row["status"]]
-                + EVIDENCE_BOOST[row["evidence"]]
-            )
-            if scope and row["scope"] == scope:
-                score += SCOPE_MATCH_BOOST
-            if from_section:
-                score -= SECTION_PENALTY
+                topic_bonus = min(TOPIC_BOOST_CAP, len(qwords & topics) * TOPIC_BOOST_PER_HIT)
+                score = (
+                    text_score
+                    + topic_bonus
+                    + IMPORTANCE_BOOST[row["importance"]]
+                    + RISK_BOOST[row["risk"]]
+                    + DURABILITY_BOOST[row["durability"]]
+                    + STATUS_BOOST[row["status"]]
+                    + EVIDENCE_BOOST[row["evidence"]]
+                )
+                if scope and row["scope"] == scope:
+                    score += SCOPE_MATCH_BOOST
+                if from_section:
+                    score -= SECTION_PENALTY
+                hard = (
+                    row["importance"] == "critical"
+                    or (row["risk"] == "critical" and row["durability"] == "invariant")
+                )
+                ranked_with_cov.append((score, hard, row, coverage))
+        else:
+            strengths = [max(0.0, -float(r["bm"])) for r in rows]
+            lo, hi = min(strengths), max(strengths)
+            span = hi - lo
+            for row, strength in zip(rows, strengths):
+                minmax_score = (
+                    TEXT_WEIGHT
+                    if span <= 0
+                    else TEXT_WEIGHT * (strength - lo) / span
+                )
+                sat_score = (
+                    TEXT_WEIGHT * (strength / (strength + BM25_SATURATION_K))
+                    if strength > 0
+                    else 0.0
+                )
+                raw_text_score = (
+                    BM25_MINMAX_BLEND * minmax_score
+                    + (1.0 - BM25_MINMAX_BLEND) * sat_score
+                )
+                topics = {x.lower() for x in str(row["fts_topics"]).split()}
+                from_section = SECTION_MARKER in topics
+                topics.discard(SECTION_MARKER)
+                coverage = _row_term_coverage(row, atomic_qwords, from_section)
+                coord = QUERY_COORD_FLOOR + (1.0 - QUERY_COORD_FLOOR) * coverage
+                text_score = raw_text_score * coord
+                if phrases or exact_idents:
+                    if from_section:
+                        haystack = f"{row['fts_summary']}\n{row['fts_body']}".lower()
+                    else:
+                        haystack = f"{row['title']}\n{row['summary']}\n{row['body']}".lower()
+                    exact_hits = sum(1 for p in phrases if p in haystack) + sum(
+                        1 for ident in exact_idents if ident in haystack
+                    )
+                    if exact_hits:
+                        text_score = min(TEXT_WEIGHT, text_score + EXACT_MATCH_BOOST)
+                topic_bonus = min(TOPIC_BOOST_CAP, len(qwords & topics) * TOPIC_BOOST_PER_HIT)
+                score = (
+                    text_score
+                    + topic_bonus
+                    + IMPORTANCE_BOOST[row["importance"]]
+                    + RISK_BOOST[row["risk"]]
+                    + DURABILITY_BOOST[row["durability"]]
+                    + STATUS_BOOST[row["status"]]
+                    + EVIDENCE_BOOST[row["evidence"]]
+                )
+                if scope and row["scope"] == scope:
+                    score += SCOPE_MATCH_BOOST
+                if from_section:
+                    score -= SECTION_PENALTY
 
-            # A caution marker for display only. It no longer reorders results:
-            # a critical record has to earn its rank on relevance plus weight,
-            # instead of pre-empting every better match in the list.
-            hard = (
-                row["importance"] == "critical"
-                or (row["risk"] == "critical" and row["durability"] == "invariant")
-            )
-            ranked_with_cov.append((score, hard, row, coverage))
+                # A caution marker for display only. It no longer reorders results:
+                # a critical record has to earn its rank on relevance plus weight,
+                # instead of pre-empting every better match in the list.
+                hard = (
+                    row["importance"] == "critical"
+                    or (row["risk"] == "critical" and row["durability"] == "invariant")
+                )
+                ranked_with_cov.append((score, hard, row, coverage))
 
         # Collapse to one entry per record only now that scores exist. A record
         # can be indexed both whole and by section, and those two rows do not

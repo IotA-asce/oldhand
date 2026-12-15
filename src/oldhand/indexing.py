@@ -17,7 +17,9 @@ import uuid
 from .constants import (
     ATTRIBUTION_WINDOW_SECONDS,
     INDEX_LAYOUT_VERSION,
+    LEGACY_TOKENIZER_SIGNATURE,
     RELATION_TYPES,
+    RETRIEVAL_PROFILES,
     SECTION_MARKER,
     TOKENIZER_SIGNATURE,
 )
@@ -32,6 +34,19 @@ from .workspace import (
 )
 from .records import record_files
 from .validation import validate_records
+
+
+def resolve_retrieval_profile(profile: str | None = None, *, default_if_unset: str | None = "default") -> str | None:
+    """Resolve retrieval profile from explicit arg, OLDHAND_RETRIEVAL_PROFILE, or default."""
+    raw = profile if profile is not None else os.environ.get("OLDHAND_RETRIEVAL_PROFILE")
+    if raw is None or not str(raw).strip():
+        return default_if_unset
+    normalized = str(raw).strip().lower()
+    if normalized not in RETRIEVAL_PROFILES:
+        raise ValueError(
+            f"Unknown retrieval profile: {raw!r}. Expected one of: {', '.join(RETRIEVAL_PROFILES)}"
+        )
+    return normalized
 
 
 def connect(root: Path) -> sqlite3.Connection:
@@ -144,7 +159,8 @@ def _serialize_expires_at(value: object) -> str | None:
 
 
 def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
-                        topic_ids: dict[tuple[str, str], int]) -> None:
+                        topic_ids: dict[tuple[str, str], int],
+                        *, legacy_layout: bool = False) -> None:
     meta = r["meta"]
     rid = str(meta["id"])
     rel_path = r["path"].relative_to(r["collection_root"]).as_posix()
@@ -209,18 +225,25 @@ def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
     # results: the record surfaces when any one of its findings
     # matches, instead of only when the document as a whole does.
     for heading, passage in split_sections(r["body"]):
+        if legacy_layout:
+            sec_title = f'{r["title"]} {heading} {expand_identifiers(heading)}'
+            sec_summary = ""
+        else:
+            sec_title = ""
+            sec_summary = f"{heading} {expand_identifiers(heading)}".strip()
         con.execute(
             "INSERT INTO entry_fts(entry_id, title, summary, body, topics)"
             " VALUES (?,?,?,?,?)",
             (rid,
-             "",
-             f"{heading} {expand_identifiers(heading)}".strip(),
+             sec_title,
+             sec_summary,
              passage + " " + expand_identifiers(passage),
              " ".join(r["topics"]) + " " + SECTION_MARKER),
         )
 
 
-def rebuild(root: Path, strict: bool = False, quiet: bool = False) -> int:
+def rebuild(root: Path, strict: bool = False, quiet: bool = False,
+            profile: str | None = None) -> int:
     """Build the index from every valid record.
 
     Fail-open by design: one malformed record is skipped and reported, it does
@@ -242,6 +265,10 @@ def rebuild(root: Path, strict: bool = False, quiet: bool = False) -> int:
         source_fingerprint = archive_fingerprint(root)
         records, errors, warnings = validate_records(root)
 
+        resolved_profile = resolve_retrieval_profile(profile) or "default"
+        is_legacy = resolved_profile == "legacy"
+        tok_sig = LEGACY_TOKENIZER_SIGNATURE if is_legacy else TOKENIZER_SIGNATURE
+
         db = db_path(root)
         db.parent.mkdir(parents=True, exist_ok=True)
         fd, staging_name = tempfile.mkstemp(prefix=db.name + ".building.", dir=db.parent)
@@ -254,6 +281,18 @@ def rebuild(root: Path, strict: bool = False, quiet: bool = False) -> int:
             con = sqlite3.connect(staging)
             con.row_factory = sqlite3.Row
             con.executescript(schema_path().read_text(encoding="utf-8"))
+            if is_legacy:
+                con.execute("DROP TABLE IF EXISTS entry_fts")
+                con.execute(
+                    """CREATE VIRTUAL TABLE entry_fts USING fts5(
+                        entry_id UNINDEXED,
+                        title,
+                        summary,
+                        body,
+                        topics,
+                        tokenize = 'unicode61 remove_diacritics 2'
+                    )"""
+                )
 
             multi = len(collections) > 1
             col_ids: dict[Path, str] = {}
@@ -268,7 +307,7 @@ def rebuild(root: Path, strict: bool = False, quiet: bool = False) -> int:
 
             topic_ids: dict[tuple[str, str], int] = {}
             for r in records:
-                _insert_record_rows(con, r, col_ids[r["collection_root"]], topic_ids)
+                _insert_record_rows(con, r, col_ids[r["collection_root"]], topic_ids, legacy_layout=is_legacy)
 
             # Relations are inserted after every entry exists, so file ordering
             # cannot cause a spurious foreign-key failure. Targets that were skipped
@@ -303,7 +342,8 @@ def rebuild(root: Path, strict: bool = False, quiet: bool = False) -> int:
                 ("schema", "1"),
                 ("index_layout", INDEX_LAYOUT_VERSION),
                 ("oldhand_version", OLDHAND_VERSION),
-                ("tokenizer", TOKENIZER_SIGNATURE),
+                ("tokenizer", tok_sig),
+                ("retrieval_profile", resolved_profile),
                 ("skipped_count", str(len(errors))),
                 ("indexed_count", str(len(records))),
                 ("fingerprint", source_fingerprint),
@@ -401,7 +441,8 @@ def generate_index(root: Path, con: sqlite3.Connection, cid: str, collection_roo
         "\n".join(out), encoding="utf-8", newline="\n")
 
 
-def _try_incremental_sync(root: Path, con: sqlite3.Connection, source_fingerprint: str) -> bool:
+def _try_incremental_sync(root: Path, con: sqlite3.Connection, source_fingerprint: str,
+                          *, profile: str = "default") -> bool:
     """Apply delta updates to an existing healthy index when safe; return False to rebuild."""
     if (root / "_topics" / ".oldhand.json").exists():
         return False
@@ -468,7 +509,7 @@ def _try_incremental_sync(root: Path, con: sqlite3.Connection, source_fingerprin
             }
             for rid in changed_ids:
                 cid, _rel_path, _chash, r = incoming[rid]
-                _insert_record_rows(con, r, cid, topic_ids)
+                _insert_record_rows(con, r, cid, topic_ids, legacy_layout=(profile == "legacy"))
 
             indexed_ids = set(incoming)
             for rid, (_cid, _rel_path, _chash, r) in incoming.items():
@@ -517,7 +558,7 @@ def _try_incremental_sync(root: Path, con: sqlite3.Connection, source_fingerprin
         return False
 
 
-def ensure_db(root: Path) -> sqlite3.Connection:
+def ensure_db(root: Path, profile: str | None = None) -> sqlite3.Connection:
     """Open the index, building it if absent or stale.
 
     A validation problem never reaches the caller as a failure: rebuild skips
@@ -528,8 +569,13 @@ def ensure_db(root: Path) -> sqlite3.Connection:
     exactly like "this knowledge does not exist" - the one wrong answer a
     memory system must never give.
     """
+    requested_profile = resolve_retrieval_profile(profile, default_if_unset=None)
     if not db_path(root).exists():
-        rebuild(root, strict=False, quiet=True)
+        resolved_profile = requested_profile or "default"
+        if resolved_profile == "default":
+            rebuild(root, strict=False, quiet=True)
+        else:
+            rebuild(root, strict=False, quiet=True, profile=resolved_profile)
         return connect(root)
 
     con = connect(root)
@@ -537,6 +583,13 @@ def ensure_db(root: Path) -> sqlite3.Connection:
     schema = read_meta(con, "schema")
     built_by = read_meta(con, "oldhand_version") or read_meta(con, "lore_version")
     tokenizer = read_meta(con, "tokenizer")
+    stored_profile = read_meta(con, "retrieval_profile", "default")
+    if stored_profile not in RETRIEVAL_PROFILES:
+        stored_profile = "default"
+    resolved_profile = requested_profile or stored_profile
+    expected_tokenizer = (
+        LEGACY_TOKENIZER_SIGNATURE if resolved_profile == "legacy" else TOKENIZER_SIGNATURE
+    )
     index_layout = read_meta(con, "index_layout")
     has_anchors_table = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entry_anchors'"
@@ -545,7 +598,8 @@ def ensure_db(root: Path) -> sqlite3.Connection:
     if (
         schema != "1"
         or built_by != OLDHAND_VERSION
-        or tokenizer != TOKENIZER_SIGNATURE
+        or tokenizer != expected_tokenizer
+        or stored_profile != resolved_profile
         or index_layout != INDEX_LAYOUT_VERSION
         or not has_anchors_table
         or not stored
@@ -554,15 +608,24 @@ def ensure_db(root: Path) -> sqlite3.Connection:
         if built_by and built_by != OLDHAND_VERSION:
             print(f"note: index was built by oldhand {built_by}; reindexing.",
                   file=sys.stderr)
-        rebuild(root, strict=False, quiet=True)
+        elif stored_profile != resolved_profile:
+            print(f"note: switching retrieval profile ({stored_profile} -> {resolved_profile}); reindexing.",
+                  file=sys.stderr)
+        if resolved_profile == "default":
+            rebuild(root, strict=False, quiet=True)
+        else:
+            rebuild(root, strict=False, quiet=True, profile=resolved_profile)
         return connect(root)
     if stored != current:
-        if _try_incremental_sync(root, con, current):
+        if _try_incremental_sync(root, con, current, profile=resolved_profile):
             return con
         con.close()
         print("note: memory Markdown changed since the last build; reindexing.",
               file=sys.stderr)
-        rebuild(root, strict=False, quiet=True)
+        if resolved_profile == "default":
+            rebuild(root, strict=False, quiet=True)
+        else:
+            rebuild(root, strict=False, quiet=True, profile=resolved_profile)
         return connect(root)
     return con
 
