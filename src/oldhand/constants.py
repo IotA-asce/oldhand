@@ -116,6 +116,12 @@ GRAPH_EXPAND_DECAY = 0.65
 TOKENIZER_SIGNATURE = "porter-unicode61"
 
 
+LEGACY_TOKENIZER_SIGNATURE = "unicode61"
+
+
+RETRIEVAL_PROFILES = ("default", "legacy")
+
+
 QUERY_STOPWORDS: frozenset[str] = frozenset({
     "the", "and", "for", "with", "from", "that", "this", "what", "when",
     "why", "how", "who", "where", "which", "did", "does", "do", "are",
