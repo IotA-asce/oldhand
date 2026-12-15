@@ -95,6 +95,9 @@ def split_sections(body: str) -> list[tuple[str, str]]:
     return out
 
 
+_LEGACY_IDENT = re.compile(r"\b(?=\w*[a-z])(?=\w*[A-Z_.])[A-Za-z][A-Za-z0-9_.]{2,}\b")
+
+
 _IDENT = re.compile(
     r"\b(?:(?=\w*[a-z])(?=\w*[A-Z_.])|(?=\w*[A-Z])(?=\w*[_.]))[A-Za-z][A-Za-z0-9_.]{2,}\b"
 )
@@ -103,7 +106,7 @@ _IDENT = re.compile(
 _CAMEL = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z]+")
 
 
-def expand_identifiers(text: str) -> str:
+def expand_identifiers(text: str, *, legacy: bool = False) -> str:
     """Component words of every identifier in `text`, space separated.
 
     Returns only the added terms, never the original, so callers decide where
@@ -112,9 +115,10 @@ def expand_identifiers(text: str) -> str:
     """
     if not text:
         return ""
+    pattern = _LEGACY_IDENT if legacy else _IDENT
     out: list[str] = []
     seen: set[str] = set()
-    for match in _IDENT.finditer(text):
+    for match in pattern.finditer(text):
         token = match.group(0)
         parts = [w for chunk in token.replace(".", "_").split("_") if chunk
                  for w in _CAMEL.findall(chunk)]
@@ -214,9 +218,9 @@ def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
     con.execute(
         "INSERT INTO entry_fts(entry_id, title, summary, body, topics) VALUES (?,?,?,?,?)",
         (rid,
-         r["title"] + " " + expand_identifiers(r["title"]),
-         r["summary"] + " " + expand_identifiers(r["summary"]),
-         r["body"] + " " + expand_identifiers(r["body"]),
+         r["title"] + " " + expand_identifiers(r["title"], legacy=legacy_layout),
+         r["summary"] + " " + expand_identifiers(r["summary"], legacy=legacy_layout),
+         r["body"] + " " + expand_identifiers(r["body"], legacy=legacy_layout),
          " ".join(r["topics"])),
     )
 
@@ -226,7 +230,7 @@ def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
     # matches, instead of only when the document as a whole does.
     for heading, passage in split_sections(r["body"]):
         if legacy_layout:
-            sec_title = f'{r["title"]} {heading} {expand_identifiers(heading)}'
+            sec_title = f'{r["title"]} {heading} {expand_identifiers(heading, legacy=True)}'
             sec_summary = ""
         else:
             sec_title = ""
@@ -237,7 +241,7 @@ def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
             (rid,
              sec_title,
              sec_summary,
-             passage + " " + expand_identifiers(passage),
+             passage + " " + expand_identifiers(passage, legacy=legacy_layout),
              " ".join(r["topics"]) + " " + SECTION_MARKER),
         )
 
