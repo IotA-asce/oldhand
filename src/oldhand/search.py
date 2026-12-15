@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from .constants import (
+    BM25_MINMAX_BLEND,
     BM25_SATURATION_K,
     DURABILITY_BOOST,
     EVIDENCE_BOOST,
@@ -629,12 +630,23 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 )
                 ranked_with_cov.append((score, hard, row, coverage))
         else:
-            for row in rows:
-                strength = max(0.0, -float(row["bm"]))
-                raw_text_score = (
+            strengths = [max(0.0, -float(r["bm"])) for r in rows]
+            lo, hi = min(strengths), max(strengths)
+            span = hi - lo
+            for row, strength in zip(rows, strengths):
+                minmax_score = (
+                    TEXT_WEIGHT
+                    if span <= 0
+                    else TEXT_WEIGHT * (strength - lo) / span
+                )
+                sat_score = (
                     TEXT_WEIGHT * (strength / (strength + BM25_SATURATION_K))
                     if strength > 0
                     else 0.0
+                )
+                raw_text_score = (
+                    BM25_MINMAX_BLEND * minmax_score
+                    + (1.0 - BM25_MINMAX_BLEND) * sat_score
                 )
                 topics = {x.lower() for x in str(row["fts_topics"]).split()}
                 from_section = SECTION_MARKER in topics
