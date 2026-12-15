@@ -173,6 +173,12 @@ class LegacyRetrievalTests(unittest.TestCase):
             self.assertEqual(s.returncode, 0, s.stderr)
             self.assertEqual(json.loads(s.stdout)["results"][0]["id"], "rec_exact_normal")
 
+    def test_legacy_ident_does_not_expand_all_caps_tokens(self) -> None:
+        from oldhand.indexing import expand_identifiers
+        self.assertEqual(expand_identifiers("ALL_CAPS_TOKEN"), "all caps token")
+        self.assertEqual(expand_identifiers("ALL_CAPS_TOKEN", legacy=True), "")
+        self.assertEqual(expand_identifiers("camelCase_token", legacy=True), "camel case token")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -95,6 +95,9 @@ def split_sections(body: str) -> list[tuple[str, str]]:
     return out
 
 
+_LEGACY_IDENT = re.compile(r"\b(?=\w*[a-z])(?=\w*[A-Z_.])[A-Za-z][A-Za-z0-9_.]{2,}\b")
+
+
 _IDENT = re.compile(
     r"\b(?:(?=\w*[a-z])(?=\w*[A-Z_.])|(?=\w*[A-Z])(?=\w*[_.]))[A-Za-z][A-Za-z0-9_.]{2,}\b"
 )
@@ -103,7 +106,7 @@ _IDENT = re.compile(
 _CAMEL = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z]+")
 
 
-def expand_identifiers(text: str) -> str:
+def expand_identifiers(text: str, *, legacy: bool = False) -> str:
     """Component words of every identifier in `text`, space separated.
 
     Returns only the added terms, never the original, so callers decide where
@@ -112,9 +115,10 @@ def expand_identifiers(text: str) -> str:
     """
     if not text:
         return ""
+    pattern = _LEGACY_IDENT if legacy else _IDENT
     out: list[str] = []
     seen: set[str] = set()
-    for match in _IDENT.finditer(text):
+    for match in pattern.finditer(text):
         token = match.group(0)
         parts = [w for chunk in token.replace(".", "_").split("_") if chunk
                  for w in _CAMEL.findall(chunk)]
@@ -148,6 +152,44 @@ def archive_fingerprint(root: Path) -> str:
                 pass
             digest.update(b"\0")
     return f"{count}:{digest.hexdigest()[:16]}"
+
+
+_SKIP_RECORD_NAMES = frozenset({"README.md", "SCHEMA.md", "MEMORY_INDEX.md"})
+
+
+def archive_stat_fingerprint(root: Path) -> str:
+    """Fast staleness pre-check using os.scandir stat metadata without reading file bodies."""
+    items: list[tuple[str, int, int, int, int]] = []
+    root_str = str(root)
+    root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    for collection_root in discover_collections(root):
+        mem_dir = os.path.join(str(collection_root), "memory")
+        if not os.path.isdir(mem_dir):
+            continue
+        stack = [mem_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        name = entry.name
+                        if entry.is_dir(follow_symlinks=True):
+                            if name != "examples":
+                                stack.append(entry.path)
+                        elif name.endswith(".md") and name not in _SKIP_RECORD_NAMES:
+                            try:
+                                st = entry.stat(follow_symlinks=True)
+                                rel = entry.path[len(root_prefix):] if entry.path.startswith(root_prefix) else entry.path
+                                items.append((rel, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
+                            except OSError:
+                                pass
+            except OSError:
+                pass
+    items.sort(key=lambda x: x[0])
+    digest = hashlib.sha256()
+    for rel, size, mtime_ns, ctime_ns, ino in items:
+        digest.update(f"{rel}\0{size}:{mtime_ns}:{ctime_ns}:{ino}\0".encode("utf-8"))
+    return f"{len(items)}:{digest.hexdigest()[:16]}"
 
 
 def _serialize_expires_at(value: object) -> str | None:
@@ -214,9 +256,9 @@ def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
     con.execute(
         "INSERT INTO entry_fts(entry_id, title, summary, body, topics) VALUES (?,?,?,?,?)",
         (rid,
-         r["title"] + " " + expand_identifiers(r["title"]),
-         r["summary"] + " " + expand_identifiers(r["summary"]),
-         r["body"] + " " + expand_identifiers(r["body"]),
+         r["title"] + " " + expand_identifiers(r["title"], legacy=legacy_layout),
+         r["summary"] + " " + expand_identifiers(r["summary"], legacy=legacy_layout),
+         r["body"] + " " + expand_identifiers(r["body"], legacy=legacy_layout),
          " ".join(r["topics"])),
     )
 
@@ -226,7 +268,7 @@ def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
     # matches, instead of only when the document as a whole does.
     for heading, passage in split_sections(r["body"]):
         if legacy_layout:
-            sec_title = f'{r["title"]} {heading} {expand_identifiers(heading)}'
+            sec_title = f'{r["title"]} {heading} {expand_identifiers(heading, legacy=True)}'
             sec_summary = ""
         else:
             sec_title = ""
@@ -237,7 +279,7 @@ def _insert_record_rows(con: sqlite3.Connection, r: dict, cid: str,
             (rid,
              sec_title,
              sec_summary,
-             passage + " " + expand_identifiers(passage),
+             passage + " " + expand_identifiers(passage, legacy=legacy_layout),
              " ".join(r["topics"]) + " " + SECTION_MARKER),
         )
 
@@ -263,6 +305,7 @@ def rebuild(root: Path, strict: bool = False, quiet: bool = False,
         # If a file changes during the build, the stored value intentionally stays
         # old so ensure_db() detects the mismatch and repairs it on the next read.
         source_fingerprint = archive_fingerprint(root)
+        source_stat_fingerprint = archive_stat_fingerprint(root)
         records, errors, warnings = validate_records(root)
 
         resolved_profile = resolve_retrieval_profile(profile) or "default"
@@ -347,6 +390,7 @@ def rebuild(root: Path, strict: bool = False, quiet: bool = False,
                 ("skipped_count", str(len(errors))),
                 ("indexed_count", str(len(records))),
                 ("fingerprint", source_fingerprint),
+                ("stat_fingerprint", source_stat_fingerprint),
                 ("built_at", datetime.now().astimezone().replace(microsecond=0).isoformat()),
             ):
                 con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?,?)", (key, value))
@@ -462,6 +506,7 @@ def _try_incremental_sync(root: Path, con: sqlite3.Connection, source_fingerprin
 
             # Refresh the snapshot inside the lock so concurrent edits cannot be missed.
             fresh_fingerprint = archive_fingerprint(root)
+            fresh_stat_fingerprint = archive_stat_fingerprint(root)
             records, errors, _warnings = validate_records(root)
             if errors:
                 return False
@@ -541,6 +586,7 @@ def _try_incremental_sync(root: Path, con: sqlite3.Connection, source_fingerprin
             for key, value in (
                 ("indexed_count", str(len(records))),
                 ("fingerprint", fresh_fingerprint),
+                ("stat_fingerprint", fresh_stat_fingerprint),
                 ("built_at", datetime.now().astimezone().replace(microsecond=0).isoformat()),
             ):
                 con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?,?)", (key, value))
@@ -580,6 +626,7 @@ def ensure_db(root: Path, profile: str | None = None) -> sqlite3.Connection:
 
     con = connect(root)
     stored = read_meta(con, "fingerprint")
+    stored_stat = read_meta(con, "stat_fingerprint")
     schema = read_meta(con, "schema")
     built_by = read_meta(con, "oldhand_version") or read_meta(con, "lore_version")
     tokenizer = read_meta(con, "tokenizer")
@@ -594,7 +641,6 @@ def ensure_db(root: Path, profile: str | None = None) -> sqlite3.Connection:
     has_anchors_table = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entry_anchors'"
     ).fetchone() is not None
-    current = archive_fingerprint(root)
     if (
         schema != "1"
         or built_by != OLDHAND_VERSION
@@ -616,6 +662,9 @@ def ensure_db(root: Path, profile: str | None = None) -> sqlite3.Connection:
         else:
             rebuild(root, strict=False, quiet=True, profile=resolved_profile)
         return connect(root)
+    if stored_stat and stored_stat == archive_stat_fingerprint(root):
+        return con
+    current = archive_fingerprint(root)
     if stored != current:
         if _try_incremental_sync(root, con, current, profile=resolved_profile):
             return con
@@ -627,6 +676,15 @@ def ensure_db(root: Path, profile: str | None = None) -> sqlite3.Connection:
         else:
             rebuild(root, strict=False, quiet=True, profile=resolved_profile)
         return connect(root)
+    # Stat metadata drifted without content change (e.g. touch); refresh stat_fingerprint.
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO index_meta(key, value) VALUES (?,?)",
+            ("stat_fingerprint", archive_stat_fingerprint(root)),
+        )
+        con.commit()
+    except sqlite3.Error:
+        pass
     return con
 
 
