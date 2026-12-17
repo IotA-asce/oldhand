@@ -20,6 +20,7 @@ released versions.
 
 ### Fixed
 
+- On Windows the index could miss an edit that kept the file size and modified time, because `st_ctime` there is the creation time. The stat-only freshness shortcut is now used only on POSIX; Windows also checks the content fingerprint before reusing the index.
 - The session-start hook now injects only `current` critical/invariant records. Historical and resolved records were presented as standing rules and, with the two-rule limit, could push a live rule out of the brief. They remain searchable.
 
 ## [0.9.0b1] - 2026-12-14

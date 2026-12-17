@@ -166,8 +166,22 @@ def archive_fingerprint(root: Path) -> str:
 _SKIP_RECORD_NAMES = frozenset({"README.md", "SCHEMA.md", "MEMORY_INDEX.md"})
 
 
+def stat_fast_path_is_sufficient() -> bool:
+    """Whether a matching stat fingerprint alone proves the archive is unchanged.
+
+    On POSIX, `st_ctime` is the inode change time and moves on every write,
+    even when a tool restores `st_mtime` and the size is unchanged. On Windows
+    `st_ctime` is the creation time, so such an edit leaves every stat field
+    unchanged; there the content fingerprint must still be checked.
+    """
+    return os.name != "nt"
+
+
 def archive_stat_fingerprint(root: Path) -> str:
-    """Fast staleness pre-check using os.scandir stat metadata without reading file bodies."""
+    """Fast staleness pre-check using os.scandir stat metadata without reading file bodies.
+
+    Sufficient on its own only where `stat_fast_path_is_sufficient()` is true.
+    """
     items: list[tuple[str, int, int, int, int]] = []
     root_str = str(root)
     root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
@@ -681,7 +695,8 @@ def ensure_db(root: Path, profile: str | None = None) -> sqlite3.Connection:
         else:
             rebuild(root, strict=False, quiet=True, profile=resolved_profile)
         return connect(root)
-    if stored_stat and stored_stat == archive_stat_fingerprint(root):
+    if (stored_stat and stat_fast_path_is_sufficient()
+            and stored_stat == archive_stat_fingerprint(root)):
         return con
     current = archive_fingerprint(root)
     if stored != current:

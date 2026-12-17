@@ -116,6 +116,37 @@ class LoreTests(unittest.TestCase):
             self.assertIn("Other facts.", body)
             self.assertNotIn("Known facts.", body)
 
+    def test_windows_style_stat_blindness_still_detects_same_size_edit(self):
+        # On Windows st_ctime is the creation time, so a same-size edit with a
+        # restored mtime leaves every stat field unchanged. Simulate that by
+        # freezing the stat fingerprint, and check the content check still runs.
+        path = self.record("a")
+        self.assertEqual(oldhand.rebuild(self.root, quiet=True), 0)
+        frozen = indexing.archive_stat_fingerprint(self.root)
+
+        def edit(old, new):
+            path.write_text(path.read_text(encoding="utf-8").replace(old, new),
+                            encoding="utf-8")
+
+        def body():
+            with contextlib.closing(oldhand.ensure_db(self.root)) as con:
+                return con.execute("SELECT body FROM entries WHERE id='a'").fetchone()[0]
+
+        with mock.patch.object(indexing, "archive_stat_fingerprint", return_value=frozen):
+            # Where the stat path is trusted, the blind fingerprint hides the edit.
+            with mock.patch.object(indexing, "stat_fast_path_is_sufficient", return_value=True):
+                edit("Known facts.", "Other facts.")
+                self.assertIn("Known facts.", body())
+            # Where it is not (Windows), the content fingerprint catches it.
+            with mock.patch.object(indexing, "stat_fast_path_is_sufficient", return_value=False):
+                self.assertIn("Other facts.", body())
+
+    def test_stat_fast_path_is_disabled_only_on_windows(self):
+        with mock.patch.object(indexing.os, "name", "nt"):
+            self.assertFalse(indexing.stat_fast_path_is_sufficient())
+        with mock.patch.object(indexing.os, "name", "posix"):
+            self.assertTrue(indexing.stat_fast_path_is_sufficient())
+
     def test_fingerprint_detects_rename_without_content_or_mtime_change(self):
         path = self.record("a")
         self.assertEqual(oldhand.rebuild(self.root, quiet=True), 0)
