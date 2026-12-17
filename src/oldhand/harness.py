@@ -869,7 +869,7 @@ def slugify(text: str, max_len: int = 48) -> str:
 def existing_ids(root: Path) -> set[str]:
     ids: set[str] = set()
     for collection_root in discover_collections(root):
-        for p in record_files(collection_root):
+        for p in record_files(collection_root, root):
             try:
                 m = FRONTMATTER_RE.match(p.read_text(encoding="utf-8"))
                 if not m:

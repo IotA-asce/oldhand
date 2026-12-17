@@ -90,7 +90,7 @@ def validate_records(root: Path) -> tuple[list[dict[str, Any]], list[str], list[
         rejected.add(path)
 
     for collection_root in discover_collections(root):
-        for p in record_files(collection_root):
+        for p in record_files(collection_root, root):
             try:
                 r = parse_record(p)
             except Exception as e:

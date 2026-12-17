@@ -11,6 +11,7 @@ import os
 from typing import Any, Iterator
 
 from .constants import PRUNE_DIRS
+from .ignore import load_ignore
 
 if os.name == "nt":
     import msvcrt
@@ -114,10 +115,11 @@ def discover_collections(root: Path, max_depth: int = 4) -> list[Path]:
 
     A workspace holds one archive per repository. Sub-collections are not
     descended into, so a repository's own subdirectories never become separate
-    collections.
+    collections. Paths listed in `<root>/.oldhandignore` are skipped.
     """
     found: list[Path] = []
     root_memory = root / "memory"
+    ignore = load_ignore(root)
     # The CLI's own directory is not an archive, even if someone relocates it
     # next to one. Without this
     # guard the starter indexes its own source directory as a collection.
@@ -132,7 +134,7 @@ def discover_collections(root: Path, max_depth: int = 4) -> list[Path]:
         except OSError:
             return True
 
-    if is_archive(root):
+    if is_archive(root) and not ignore.matches(root_memory):
         found.append(root)
 
     def walk(directory: Path, depth: int) -> None:
@@ -146,6 +148,8 @@ def discover_collections(root: Path, max_depth: int = 4) -> list[Path]:
             if child.name in PRUNE_DIRS or child.name.startswith("."):
                 continue
             if child == root_memory:
+                continue
+            if ignore and ignore.matches(child):
                 continue
             if is_archive(child):
                 found.append(child)

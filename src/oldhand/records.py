@@ -298,16 +298,21 @@ def parse_record(path: Path) -> dict[str, Any]:
     }
 
 
-def record_files(collection_root: Path) -> list[Path]:
+def record_files(collection_root: Path, root: Path | None = None) -> list[Path]:
+    """Record files of one collection; with `root`, `.oldhandignore` applies."""
     mem = collection_root / "memory"
     if not mem.is_dir():
         return []
+    from .ignore import load_ignore
+    ignore = load_ignore(root) if root is not None else None
     files = []
     for p in mem.rglob("*.md"):
         if p.name in {"README.md", "SCHEMA.md", "MEMORY_INDEX.md"}:
             continue
         # examples document the format but are not live memory
         if "examples" in p.parts:
+            continue
+        if ignore and ignore.matches(p):
             continue
         files.append(p)
     return sorted(files)

@@ -32,6 +32,7 @@ from .workspace import (
     display_path,
     schema_path,
 )
+from .ignore import ignore_file, load_ignore
 from .records import record_files
 from .validation import validate_records
 
@@ -142,7 +143,7 @@ def archive_fingerprint(root: Path) -> str:
     digest = hashlib.sha256()
     count = 0
     for collection_root in discover_collections(root):
-        for p in record_files(collection_root):
+        for p in record_files(collection_root, root):
             count += 1
             digest.update(str(p.relative_to(root)).encode("utf-8"))
             digest.update(b"\0")
@@ -151,6 +152,14 @@ def archive_fingerprint(root: Path) -> str:
             except OSError:
                 pass
             digest.update(b"\0")
+    ignore_path = ignore_file(root)
+    if ignore_path.is_file():
+        # Only present files contribute, so archives without one keep their
+        # existing fingerprint; editing the file forces a rebuild.
+        try:
+            digest.update(b"\0oldhandignore\0" + ignore_path.read_bytes())
+        except OSError:
+            pass
     return f"{count}:{digest.hexdigest()[:16]}"
 
 
@@ -162,6 +171,7 @@ def archive_stat_fingerprint(root: Path) -> str:
     items: list[tuple[str, int, int, int, int]] = []
     root_str = str(root)
     root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    ignore = load_ignore(root)
     for collection_root in discover_collections(root):
         mem_dir = os.path.join(str(collection_root), "memory")
         if not os.path.isdir(mem_dir):
@@ -174,9 +184,11 @@ def archive_stat_fingerprint(root: Path) -> str:
                     for entry in it:
                         name = entry.name
                         if entry.is_dir(follow_symlinks=True):
-                            if name != "examples":
+                            if name != "examples" and not (ignore and ignore.matches(Path(entry.path))):
                                 stack.append(entry.path)
                         elif name.endswith(".md") and name not in _SKIP_RECORD_NAMES:
+                            if ignore and ignore.matches(Path(entry.path)):
+                                continue
                             try:
                                 st = entry.stat(follow_symlinks=True)
                                 rel = entry.path[len(root_prefix):] if entry.path.startswith(root_prefix) else entry.path
@@ -185,6 +197,13 @@ def archive_stat_fingerprint(root: Path) -> str:
                                 pass
             except OSError:
                 pass
+    ignore_path = ignore_file(root)
+    if ignore_path.is_file():
+        try:
+            st = ignore_path.stat()
+            items.append(("\0oldhandignore", st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino))
+        except OSError:
+            pass
     items.sort(key=lambda x: x[0])
     digest = hashlib.sha256()
     for rel, size, mtime_ns, ctime_ns, ino in items:

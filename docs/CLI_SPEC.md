@@ -273,6 +273,34 @@ repository. Each collection gets its own generated `memory/MEMORY_INDEX.md`.
 Restrict a query to one archive with `--collection <name>`, where the name is
 the path shown by `stats` (`.` relative, for example `services/catalog`).
 
+### Excluding paths with `.oldhandignore`
+
+An optional `.oldhandignore` file at the archive root lists paths Oldhand
+treats as absent. They are not discovered as collections, validated, indexed or
+searched, so an invalid record there no longer blocks write commands such as
+`status` or `topic`.
+
+```text
+# a project whose notes must never be indexed
+private-project/
+# backups of memory/ kept inside the workspace
+backups/*
+# a scratch folder inside the root archive
+memory/scratch
+# any folder named drafts, at any depth
+drafts
+```
+
+- One pattern per line, using `fnmatch` syntax (`*`, `?`, `[...]`). Blank
+  lines and lines starting with `#` are skipped.
+- A pattern containing `/` is matched against the root-relative path and each
+  of its ancestors, so `private-project` covers everything beneath it.
+- A pattern without `/` matches any single path component at any depth.
+- A leading `/` or `./` and a trailing `/` make no difference. Negation
+  (`!pattern`) is not supported, and such lines are skipped.
+- Editing the file makes the index stale, so the next read rebuilds it.
+  Without the file, nothing changes.
+
 ## Search behavior
 
 Default search:
