@@ -231,6 +231,31 @@ class ActiveDreamTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("lore_historical_rule", out)
 
+    def test_post_tool_reads_antigravity_nested_tool_call(self):
+        # Antigravity sends {"toolCall": {"name", "args": {"Path", ...}}} rather
+        # than Claude's top-level tool_name / tool_input.
+        target = self.root / "src" / "app.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x = 1\n", encoding="utf-8")
+        for payload in (
+            {"toolCall": {"name": "edit_file",
+                          "args": {"Path": str(target), "Target": "x", "Replacement": "y"}}},
+            {"toolCall": {"name": "read_file", "args": {"Path": "/etc/hosts"}},
+             "error": "outside the workspace"},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}},
+            {"toolCall": "not-a-dict", "error": "malformed payload"},
+        ):
+            rc, out, _ = self._run_cli("hook", "post-tool", "--harness", "antigravity",
+                                       stdin_text=json.dumps(payload))
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out), {})
+        rows = [json.loads(line) for line in
+                (self.root / ".oldhand" / "sessions.jsonl").read_text(encoding="utf-8").splitlines()]
+        touches = [r for r in rows if r["event"] == "file_touch"]
+        friction = [r for r in rows if r["event"] == "tool_friction"]
+        self.assertEqual([(r["tool"], r["path"]) for r in touches], [("edit_file", "src/app.py")])
+        self.assertEqual([r["tool"] for r in friction], ["read_file", "unknown"])
+
     def test_dream_detectors_gates_apply_reject_and_auto_apply(self):
         # 1. Expired active record -> retire_expired (auto_applicable)
         self._write_note(

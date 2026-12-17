@@ -56,10 +56,24 @@ def _append_session_event(root: Path, row: dict[str, Any]) -> None:
         return
 
 
+def _antigravity_tool_call(payload: dict[str, Any]) -> dict[str, Any]:
+    """Antigravity nests the tool as `toolCall: {"name": ..., "args": {...}}`."""
+    tool_call = payload.get("toolCall")
+    return tool_call if isinstance(tool_call, dict) else {}
+
+
+def _hook_tool_name(payload: dict[str, Any]) -> str:
+    name = (payload.get("tool_name") or payload.get("toolName")
+            or _antigravity_tool_call(payload).get("name") or "")
+    return str(name).strip()
+
+
 def _extract_touched_path(root: Path, payload: dict[str, Any]) -> str | None:
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         tool_input = payload.get("toolInput")
+    if not isinstance(tool_input, dict):
+        tool_input = _antigravity_tool_call(payload).get("args")
     if not isinstance(tool_input, dict):
         return None
     raw_path = None
@@ -230,7 +244,7 @@ def hook_post_tool(
 ) -> int:
     """Silently capture tool friction and repo file touches from PostToolUse payloads."""
     payload = _read_hook_stdin()
-    tool_name = str(payload.get("tool_name") or payload.get("toolName") or "").strip()
+    tool_name = _hook_tool_name(payload)
     raw_error = payload.get("error")
     is_error = bool(payload.get("is_error") or payload.get("isError"))
     if isinstance(raw_error, dict):
