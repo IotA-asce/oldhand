@@ -204,6 +204,33 @@ class ActiveDreamTests(unittest.TestCase):
         self.assertEqual(events.count("tool_friction"), 1)
         self.assertEqual(events.count("stop"), 3)
 
+    def test_session_start_injects_only_current_critical_records(self):
+        self._write_note(
+            "lore_live_rule",
+            title="Never commit credentials to the repository",
+            summary="Credentials belong in the OS keyring, never in tracked files.",
+            importance="critical", risk="critical", durability="invariant",
+        )
+        for status in ("historical", "resolved", "deprecated"):
+            self._write_note(
+                f"lore_{status}_rule",
+                title=f"A {status} rule that no longer applies",
+                summary=f"This {status} guidance must not be injected as a rule.",
+                importance="critical", risk="critical", durability="invariant",
+                status=status,
+            )
+        rc, _, _ = self._run_cli("rebuild")
+        self.assertEqual(rc, 0)
+
+        rc, out, _ = self._run_cli("hook", "session-start", "--harness", "generic", "--json")
+        self.assertEqual(rc, 0)
+        ids = [item["id"] for item in json.loads(out)["invariants"]]
+        self.assertEqual(ids, ["lore_live_rule"])
+
+        rc, out, _ = self._run_cli("search", "rule that no longer applies", "--history")
+        self.assertEqual(rc, 0)
+        self.assertIn("lore_historical_rule", out)
+
     def test_dream_detectors_gates_apply_reject_and_auto_apply(self):
         # 1. Expired active record -> retire_expired (auto_applicable)
         self._write_note(

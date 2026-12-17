@@ -1293,7 +1293,12 @@ def top_critical_invariants(
     limit: int = 2,
     exclude_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return active non-expired critical or high-risk invariant records."""
+    """Return current, non-expired critical or high-risk invariant records.
+
+    These are injected as standing rules at session start, so only records
+    whose status is `current` qualify: historical, resolved, superseded and
+    deprecated records stay searchable but are never presented as rules.
+    """
     if limit <= 0:
         return []
     skip = exclude_ids or set()
@@ -1304,7 +1309,7 @@ def top_critical_invariants(
                       e.expires_at, e.summary, e.path, c.name AS collection_name
                FROM entries e
                JOIN collections c ON c.id = e.collection_id
-               WHERE e.status NOT IN ('superseded','deprecated')
+               WHERE e.status = 'current'
                  AND (
                      e.importance = 'critical'
                      OR (e.risk IN ('critical', 'high') AND e.durability = 'invariant')

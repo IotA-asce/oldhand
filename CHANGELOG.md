@@ -18,6 +18,10 @@ released versions.
 - Path C continuation protocol (`prepare_continuation`, `acknowledge_continuation`, `inspect_receipts`) with SHA-256 checkpoints, open-tool reconciliation, and stale-revision protection (`src/oldhand/continuation.py`).
 - Held-out qualification suite (`benchmarks/conv_qualification.py`) and 100,000-event local overhead benchmark (`benchmarks/conv_stress_100k.py`), plus [docs/CONVERSATIONAL_MEMORY.md](docs/CONVERSATIONAL_MEMORY.md).
 
+### Fixed
+
+- The session-start hook now injects only `current` critical/invariant records. Historical and resolved records were presented as standing rules and, with the two-rule limit, could push a live rule out of the brief. They remain searchable.
+
 ## [0.9.0b1] - 2026-12-14
 
 ### Added
