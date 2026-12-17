@@ -10,7 +10,7 @@ released versions.
 
 ### Added
 
-- Optional `.oldhandignore` at the archive root: listed paths (fnmatch patterns, gitignore-like component matching) are skipped by collection discovery, validation, indexing and search, so an excluded project or an in-workspace backup can no longer duplicate IDs or block write commands. Editing the file invalidates the index. See [docs/CLI_SPEC.md](docs/CLI_SPEC.md#excluding-paths-with-oldhandignore).
+- Optional `.oldhandignore` at the archive root: listed paths (fnmatch patterns, gitignore-like component matching) are skipped by collection discovery, validation, indexing and search, so an excluded project or an in-workspace backup can no longer duplicate IDs or block write commands. A leading `/` anchors a pattern to the root, as in gitignore. Editing the file invalidates the index. See [docs/CLI_SPEC.md](docs/CLI_SPEC.md#excluding-paths-with-oldhandignore).
 - Opt-in private conversation archive (`oldhand conv`) with canonical JSONL event logs, disposable FTS5 `index.db`, pre-persistence secret redaction, scope isolation, replay deduplication, fork ancestry, and complete erasure (`forget`/`purge`) with anti-resurrection tombstones (`src/oldhand/conversations.py`, `src/oldhand/conv_cli.py`).
 - Host transcript normalizers and destination-gated cross-host recall for Antigravity (`agy`), Codex (`codex`), and Claude Code (`claude`) with explicit `CoverageGap` detection (`src/oldhand/adapters.py`).
 - Timeline, exact verbatim quote, identifier, speaker, timezone-aware relative chronology, ordinal, and ambiguity-aware search (`src/oldhand/conv_search.py`).

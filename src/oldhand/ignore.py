@@ -3,10 +3,11 @@
 Each non-blank line that does not start with `#` names a path, relative to
 the root, that Oldhand treats as absent: it is not discovered as a
 collection, validated, indexed or searched. Patterns use `fnmatch` syntax.
-A pattern containing `/` matches the root-relative path (or any of its
-ancestors); a pattern without `/` matches any single path component, as in
-gitignore. A leading `/` or `./` and a trailing `/` are ignored. Negation
-(`!pattern`) is not supported and such lines are skipped.
+As in gitignore, a pattern with a leading `/` (or `./`) or a `/` in the
+middle is anchored: it matches the root-relative path or any of its
+ancestors. Any other pattern matches a single path component at any depth.
+A trailing `/` makes no difference. Negation (`!pattern`) is not supported
+and such lines are skipped.
 
 Without the file nothing changes.
 """
@@ -39,7 +40,8 @@ class IgnoreRules:
         prefixes = ["/".join(parts[: i + 1]) for i in range(len(parts))]
         for pattern in self.patterns:
             if "/" in pattern:
-                if any(fnmatchcase(prefix, pattern) for prefix in prefixes):
+                anchored = pattern.lstrip("/")
+                if any(fnmatchcase(prefix, anchored) for prefix in prefixes):
                     return True
             elif any(fnmatchcase(part, pattern) for part in parts):
                 return True
@@ -66,11 +68,14 @@ def parse_patterns(text: str) -> tuple[str, ...]:
         if not line or line.startswith("#") or line.startswith("!"):
             continue
         line = line.replace("\\", "/")
+        anchored = line.startswith("/") or line.startswith("./")
         while line.startswith("./"):
             line = line[2:]
         line = line.strip("/")
-        if line and line != ".":
-            patterns.append(line)
+        if not line or line == ".":
+            continue
+        # Anchored patterns keep one leading "/" as their marker.
+        patterns.append("/" + line if anchored and "/" not in line else line)
     return tuple(patterns)
 
 

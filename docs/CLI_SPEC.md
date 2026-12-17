@@ -281,8 +281,8 @@ searched, so an invalid record there no longer blocks write commands such as
 `status` or `topic`.
 
 ```text
-# a project whose notes must never be indexed
-private-project/
+# a project whose notes must never be indexed (leading / = only at the root)
+/private-project/
 # backups of memory/ kept inside the workspace
 backups/*
 # a scratch folder inside the root archive
@@ -293,11 +293,14 @@ drafts
 
 - One pattern per line, using `fnmatch` syntax (`*`, `?`, `[...]`). Blank
   lines and lines starting with `#` are skipped.
-- A pattern containing `/` is matched against the root-relative path and each
-  of its ancestors, so `private-project` covers everything beneath it.
-- A pattern without `/` matches any single path component at any depth.
-- A leading `/` or `./` and a trailing `/` make no difference. Negation
-  (`!pattern`) is not supported, and such lines are skipped.
+- As in gitignore, a pattern that starts with `/` (or `./`), or has a `/` in
+  the middle, is anchored to the root. It is matched against the root-relative
+  path and each of its ancestors, so `/private-project` covers everything
+  beneath it but not `memory/private-project`.
+- Any other pattern, such as `drafts` or `drafts/`, matches a single path
+  component at any depth.
+- A trailing `/` makes no difference. Negation (`!pattern`) is not supported,
+  and such lines are skipped.
 - Editing the file makes the index stale, so the next read rebuilds it.
   Without the file, nothing changes.
 

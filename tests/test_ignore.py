@@ -19,8 +19,16 @@ class IgnorePatternTests(unittest.TestCase):
 
     def test_comments_blanks_negation_and_slashes_are_normalised(self):
         self.assertEqual(
-            parse_patterns("# note\n\n/Secret/\n./backups/\n!keep\n  scratch  \n.\n/\n"),
-            ("Secret", "backups", "scratch"))
+            parse_patterns("# note\n\n/Secret/\n./backups/\n!keep\n  scratch  \n.\n/\nlogs/\n"),
+            ("/Secret", "/backups", "scratch", "logs"))
+
+    def test_leading_slash_anchors_a_single_name_to_the_root(self):
+        rules = self.rules("/tool\n")
+        self.assertTrue(rules.matches_relative("tool"))
+        self.assertTrue(rules.matches_relative("tool/memory/a.md"))
+        self.assertFalse(rules.matches_relative("memory/tool/a.md"))
+        unanchored = self.rules("tool/\n")
+        self.assertTrue(unanchored.matches_relative("memory/tool/a.md"))
 
     def test_slash_pattern_matches_path_and_descendants_only_from_root(self):
         rules = self.rules("projects/private\n")
