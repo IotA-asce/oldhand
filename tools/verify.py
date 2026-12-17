@@ -39,7 +39,9 @@ def run_checks(root):
                       feature_version=(3, 10))
     subprocess.run(
         [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests",
-         "-p", "test_*.py", "-v"], cwd=root, env=env, check=True)
+         "-p", "test_*.py", "-v"], cwd=root, env=env, check=True,
+        # A background shell can leave stdin open forever; tests must not wait on it.
+        stdin=subprocess.DEVNULL)
     subprocess.run([sys.executable, "-B", "-m", "oldhand.cli", "selftest"],
                    cwd=root, env=env, check=True)
 

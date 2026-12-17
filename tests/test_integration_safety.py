@@ -25,6 +25,8 @@ def _run_cli(root: pathlib.Path, args: list[str]) -> subprocess.CompletedProcess
     return subprocess.run(
         [sys.executable, "-m", "oldhand.cli", "--root", str(root), *args],
         env=env,
+        # Hooks read stdin until EOF; never inherit the runner's (possibly open) stdin.
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
     )
