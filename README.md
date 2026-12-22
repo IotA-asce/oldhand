@@ -39,7 +39,15 @@ rerunning an agent or evaluator. Delete `.oldhand/`; the source survives.
 > The point is not to remember everything. It is to stop paying twice for what
 > mattered.
 
-## What changed in 0.10.0b1
+## What changed in 0.10.0b2
+
+- **One command to start.** `oldhand quickstart` creates the archive, connects
+  Claude Code to your project, and checks that a real search works.
+- **Automatic search in Claude Code.** Each message you send brings up the few
+  notes that share its subject.
+- **`setup` writes to your project,** no longer to the archive folder.
+
+From `0.10.0b1`:
 
 - **Search ranking is fixed.** Versions `0.7.0b1` through `0.9.0b1` could place
   an important but loosely related record above an exact match. Upgrading
@@ -88,7 +96,7 @@ python3 -B docs/make_demo_svg.py    # redraw the image from its output
 ## Install
 
 ```bash
-pipx install oldhand==0.10.0b1     # or: pip install --upgrade --pre oldhand
+pipx install oldhand==0.10.0b2     # or: pip install --upgrade --pre oldhand
 cd my-project
 oldhand quickstart
 ```
@@ -102,7 +110,7 @@ Nothing is written to your shell profile or your global Claude settings.
 To keep one archive for several projects, run
 `oldhand quickstart --archive ~/knowledge` in each of them.
 
-> This is a **beta** (`0.10.0b1`), so `pip` needs `--pre` unless you pin the
+> This is a **beta** (`0.10.0b2`), so `pip` needs `--pre` unless you pin the
 > version.
 
 Python 3.10+ on Windows, macOS, and Linux. No account, server, API key, model,

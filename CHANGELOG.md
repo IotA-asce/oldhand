@@ -8,6 +8,8 @@ released versions.
 
 ## [Unreleased]
 
+## [0.10.0b2] - 2026-12-22
+
 ### Added
 
 - `oldhand quickstart` sets up memory for a project in one step: it creates or reuses an archive, connects Claude Code, and runs the installed hook with a real search to show that it works. See [docs/CLI_SPEC.md](docs/CLI_SPEC.md#quickstart).
