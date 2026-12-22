@@ -39,16 +39,19 @@ rerunning an agent or evaluator. Delete `.oldhand/`; the source survives.
 > The point is not to remember everything. It is to stop paying twice for what
 > mattered.
 
-## What changed in 0.9.0b1
+## What changed in 0.10.0b1
 
-- **Choose when search should return nothing.** Use `--min-coverage 0.75` for
-  query-term overlap or `--min-score` for a ranking floor. Inspect per-hit
-  coverage with `--json`. Neither signal measures factual correctness.
-- **Find skills alongside decisions.** Preview `oldhand sync-skills --source ./skills --trust repo --dry-run`
-  before importing. Review the generated Markdown and source paths before sharing.
-- **Check operational guidance.** Validation warns about possible secrets,
-  suspicious skill or procedure text and missing procedure verification.
-  AutoDream flags stale procedures for review.
+- **Search ranking is fixed.** Versions `0.7.0b1` through `0.9.0b1` could place
+  an important but loosely related record above an exact match. Upgrading
+  rebuilds the local index on the first search; your Markdown is untouched.
+  Set `OLDHAND_RETRIEVAL_PROFILE=legacy` to keep the `0.6.0b1` ranking.
+- **Require an exact phrase.** `oldhand search '"exact phrase"' --strict-phrase`
+  returns only records that contain it.
+- **Leave paths out of the archive.** List them in an optional
+  [`.oldhandignore`](https://github.com/IotA-asce/oldhand/blob/main/docs/CLI_SPEC.md#excluding-paths-with-oldhandignore).
+- **Keep a private conversation archive, if you want one.** `oldhand conv` is
+  off until you enable it, and stores data outside your repositories. See
+  [CONVERSATIONAL_MEMORY.md](https://github.com/IotA-asce/oldhand/blob/main/docs/CONVERSATIONAL_MEMORY.md).
 
 ![Synthetic CLI excerpts showing filtered search, a completed run and score-greedy replay](https://raw.githubusercontent.com/IotA-asce/oldhand/main/docs/img/cli-tour.svg)
 
@@ -85,12 +88,12 @@ python3 -B docs/make_demo_svg.py    # redraw the image from its output
 ## Install
 
 ```bash
-pipx install oldhand==0.9.0b1      # or: pip install --upgrade --pre oldhand
+pipx install oldhand==0.10.0b1     # or: pip install --upgrade --pre oldhand
 oldhand init ~/knowledge
 export OLDHAND_ROOT=~/knowledge
 ```
 
-> This is a **beta** (`0.9.0b1`), so `pip` needs `--pre` unless you pin the
+> This is a **beta** (`0.10.0b1`), so `pip` needs `--pre` unless you pin the
 > version.
 
 Python 3.10+ on Windows, macOS, and Linux. No account, server, API key, model,

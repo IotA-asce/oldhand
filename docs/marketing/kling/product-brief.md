@@ -2,7 +2,7 @@
 
 **Your code remembers what survived. Oldhand remembers why.**
 
-Oldhand 0.9.0b1 is a local engineering memory CLI for developers and teams
+Oldhand 0.10.0b1 is a local engineering memory CLI for developers and teams
 working with coding agents. A maintainer can record why a staging configuration
 must replace defaults. The next agent can find that constraint before proposing
 a merge, inspect the evidence and revisit the investigation that established it.

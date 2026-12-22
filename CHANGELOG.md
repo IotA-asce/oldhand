@@ -8,8 +8,13 @@ released versions.
 
 ## [Unreleased]
 
+## [0.10.0b1] - 2026-12-22
+
 ### Added
 
+- `--profile default|legacy` on `oldhand search` and `oldhand rebuild`, plus the `OLDHAND_RETRIEVAL_PROFILE` environment variable. `legacy` reproduces `0.6.0b1` tokenization and ranking. Changing the profile rebuilds the local index. A plain `oldhand rebuild` returns to `default`, so set the variable to stay on `legacy`. See [docs/CLI_SPEC.md](docs/CLI_SPEC.md#retrieval-profiles).
+- `oldhand search --strict-phrase` returns only records that contain every double-quoted phrase within one field or section. Without the flag, quoted phrases remain a ranking boost.
+- `tools/offline_eval/run_offline_eval.py` compares both profiles on a private archive. It reads the source without changing it, works in a temporary copy, and exports aggregate numbers only. It ships in the source distribution, not the wheel.
 - Optional `.oldhandignore` at the archive root: listed paths (fnmatch patterns, gitignore-like component matching) are skipped by collection discovery, validation, indexing and search, so an excluded project or an in-workspace backup can no longer duplicate IDs or block write commands. A leading `/` anchors a pattern to the root, as in gitignore. Editing the file invalidates the index. See [docs/CLI_SPEC.md](docs/CLI_SPEC.md#excluding-paths-with-oldhandignore).
 - Opt-in private conversation archive (`oldhand conv`) with canonical JSONL event logs, disposable FTS5 `index.db`, pre-persistence secret redaction, scope isolation, replay deduplication, fork ancestry, and complete erasure (`forget`/`purge`) with anti-resurrection tombstones (`src/oldhand/conversations.py`, `src/oldhand/conv_cli.py`).
 - Host transcript normalizers and destination-gated cross-host recall for Antigravity (`agy`), Codex (`codex`), and Claude Code (`claude`) with explicit `CoverageGap` detection (`src/oldhand/adapters.py`).
@@ -18,8 +23,13 @@ released versions.
 - Path C continuation protocol (`prepare_continuation`, `acknowledge_continuation`, `inspect_receipts`) with SHA-256 checkpoints, open-tool reconciliation, and stale-revision protection (`src/oldhand/continuation.py`).
 - Held-out qualification suite (`benchmarks/conv_qualification.py`) and 100,000-event local overhead benchmark (`benchmarks/conv_stress_100k.py`), plus [docs/CONVERSATIONAL_MEMORY.md](docs/CONVERSATIONAL_MEMORY.md).
 
+### Changed
+
+- Searches on an unchanged archive check file metadata instead of hashing every record, which makes them faster on large archives (macOS and Linux only).
+
 ### Fixed
 
+- Default search ranking, which regressed in `0.7.0b1` and stayed that way through `0.9.0b1`. Text scores were compressed so much that a high-importance record with a weaker match could outrank an exact one. Relevance now combines saturated and min-max BM25, and matching more of the query counts for more. The index rebuilds itself on the first search after upgrading. `tests/test_retrieval_regression.py` guards against a repeat.
 - `oldhand hook post-tool --harness antigravity` now reads Antigravity's nested `toolCall: {name, args}` payload, so its tool errors carry the real tool name instead of `unknown` and its file edits (`args.Path`) are recorded as file touches.
 - On Windows the index could miss an edit that kept the file size and modified time, because `st_ctime` there is the creation time. The stat-only freshness shortcut is now used only on POSIX; Windows also checks the content fingerprint before reusing the index.
 - The session-start hook now injects only `current` critical/invariant records. Historical and resolved records were presented as standing rules and, with the two-rule limit, could push a live rule out of the brief. They remain searchable.

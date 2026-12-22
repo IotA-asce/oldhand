@@ -7,7 +7,7 @@ interface when the console script is not on PATH.
 ## Install
 
 ```bash
-python -m pip install --upgrade oldhand==0.9.0b1
+python -m pip install --upgrade oldhand==0.10.0b1
 ```
 
 For source development, run `python -m pip install -e .` from the checkout.
@@ -29,10 +29,10 @@ oldhand dream-status [--json]
 oldhand dream-apply <proposal-id> [--mark-done] [--json]
 oldhand dream-reject <proposal-id> [--reason TEXT] [--json]
 oldhand validate [--json]
-oldhand rebuild [--strict]
+oldhand rebuild [--strict] [--profile <default|legacy>]
 oldhand search "query"
 oldhand search --history "query"
-oldhand search "query" --collection <name> --scope <scope> --type <type> --topic <topic> --status <status> --importance <level> --limit N [--expand] [--min-score N] [--min-coverage R] [--budget N] [--json]
+oldhand search "query" --collection <name> --scope <scope> --type <type> --topic <topic> --status <status> --importance <level> --limit N [--expand] [--min-score N] [--min-coverage R] [--strict-phrase] [--profile <default|legacy>] [--budget N] [--json]
 oldhand show <id> [--section HEADING] [--budget N] [--json]
 oldhand context (--files <path>... | --git-diff) [--limit N] [--collection <name>] [--expand] [--json]
 oldhand backlinks <id> [--json]
@@ -72,9 +72,11 @@ oldhand feedback-summary [--json]
 oldhand feedback-propose [--split regression|holdout] [--judge human|agent|unknown] [--json]
 oldhand metrics [--full] [--export <path>] [--since YYYY-MM-DD --until YYYY-MM-DD]
 oldhand obsidian
+oldhand conv <subcommand> [...]
 ```
 
-Each has its own section below. `oldhand --help` is authoritative if this list
+Each has its own section below, except `oldhand conv`, the opt-in private
+conversation archive covered in [CONVERSATIONAL_MEMORY.md](CONVERSATIONAL_MEMORY.md). `oldhand --help` is authoritative if this list
 and the parser ever disagree.
 
 ## Search cutoffs and skill import
@@ -316,8 +318,26 @@ Default search:
 - excludes `superseded`, `deprecated`, and expired (`expires_at` in the past) records unless `--history` or `--status` is specified;
 - surfaces active `contradicts` warnings and `caused_by`/`depends_on` context inline, with optional `--expand` for 1-hop active causal/dependency neighbor expansion;
 - returns ranked summaries rather than full bodies;
-- combines query-independent saturated BM25 relevance with topic, importance, risk, durability, status, and optional scope;
+- blends saturated and min-max normalized BM25 relevance, then combines it with topic, importance, risk, durability, status, and optional scope;
 - gives recency no authority in v1.
+
+Use `--strict-phrase` to require exact phrases. Every double-quoted phrase must
+appear within a single title, summary, or heading-bounded section; matching
+ignores case and collapses whitespace. If nothing is quoted, the whole query is
+treated as one phrase. Without the flag, quoted phrases only boost ranking.
+
+### Retrieval profiles
+
+`--profile legacy` uses the `0.6.0b1` tokenizer, index layout, and ranking.
+`--profile default` uses the current ones. `OLDHAND_RETRIEVAL_PROFILE` sets the
+same choice for every command, and an explicit `--profile` overrides it.
+
+The index stores its profile, and searches keep using it. Switching rebuilds the
+index. A plain `oldhand rebuild`, and commands that run a full rebuild, return
+to `default`, so set `OLDHAND_RETRIEVAL_PROFILE=legacy` to stay on `legacy`.
+Canonical Markdown is never changed.
+
+### Filters and output
 
 Use `--type <type>` to restrict results to one record type, such as
 `constraint`, `decision`, or `lesson`. The filter applies before ranking, so
