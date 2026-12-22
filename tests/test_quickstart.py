@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -23,8 +24,6 @@ class QuickstartTests(unittest.TestCase):
         self.local = self.project / ".claude" / "settings.local.json"
         self.shared = self.project / ".claude" / "settings.json"
         env = {k: v for k, v in os.environ.items() if k not in ("OLDHAND_ROOT", "LORE_ROOT")}
-        # The hook runs in a new process, which must find this source tree.
-        env["PYTHONPATH"] = str(Path(cli.__file__).resolve().parents[1])
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -147,7 +146,7 @@ class QuickstartTests(unittest.TestCase):
         self.assertNotIn(".oldhand/", status)
 
     def test_reading_without_an_archive_fails_and_creates_nothing(self):
-        for args in (("search", "x"), ("show", "x"), ("list",), ("context", "--files", "a.py"), ("rebuild",)):
+        for args in (("search", "x"), ("show", "x"), ("list",), ("new", "--title", "x", "--type", "lesson", "--importance", "normal"), ("context", "--files", "a.py"), ("rebuild",)):
             code, _, err = self.run_cli(*args)
             self.assertEqual(code, 1, args)
             self.assertIn("oldhand quickstart", err)
@@ -186,6 +185,42 @@ class QuickstartTests(unittest.TestCase):
         with mock.patch.object(recall, "search", side_effect=RuntimeError):
             self.assertEqual(self.hook("how does this project keep engineering notes"), "")
 
+        with mock.patch.object(recall, "search", side_effect=SystemExit(2)):
+            self.assertEqual(self.hook("how does this project keep engineering notes"), "")
+
+    def test_large_pastes_do_not_hold_up_the_message(self):
+        for paste in ("<a " * 70000, "<div><p>text\n" * 15000):
+            start = time.monotonic()
+            recall.prompt_terms(paste)
+            self.assertLess(time.monotonic() - start, 1.0)
+        self.assertEqual(recall.prompt_terms("<log>" + "kafka consumer " * 5000 + "</log>"), [])
+        self.assertIn("kafka", recall.prompt_terms("why did kafka fail\n" + "x<y " * 9000))
+
+    def test_check_uses_our_hook_when_the_user_has_one_too(self):
+        self.run_cli("quickstart", "--yes")
+        settings = json.loads(self.local.read_text(encoding="utf-8"))
+        settings["hooks"]["UserPromptSubmit"].append(
+            {"hooks": [{"type": "command", "command": "exit 1"}]})
+        self.local.write_text(json.dumps(settings), encoding="utf-8")
+        code, _, err = self.run_cli("quickstart", "--yes")
+        self.assertEqual(code, 0, err)
+
+    def test_separate_archive_tells_the_person_how_to_reach_it(self):
+        archive = self.base / "shared notes"
+        _, out, _ = self.run_cli("quickstart", "--archive", archive, "--yes")
+        self.assertIn(f'export OLDHAND_ROOT="{archive.as_posix()}"', out)
+
+    def test_antigravity_hooks_hold_no_personal_paths(self):
+        archive = self.base / "shared notes"
+        self.run_cli("init", archive)
+        with mock.patch.dict(os.environ, {"OLDHAND_ROOT": str(archive)}):
+            code, out, err = self.run_cli("setup", "antigravity", "--active", "--apply")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Set OLDHAND_ROOT", out)
+        for path in (self.project / ".agents").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(self.base.as_posix(), path.read_text(encoding="utf-8"))
+
     def test_context_names_a_command_that_reaches_this_archive(self):
         archive = self.base / "shared notes"
         self.run_cli("quickstart", "--archive", archive, "--yes")
@@ -205,7 +240,8 @@ class QuickstartTests(unittest.TestCase):
         for command, owned in (
             ("oldhand hook stop --harness claude", True),
             ('"/a b/oldhand" --root "/x \\"q\\" y" hook prompt --harness claude', True),
-            ("/p/python3 -m oldhand.cli --root /x hook stop", True),
+            ("/p/python3 /src/oldhand --root /x hook stop", True),
+            ('"/p q/python3" "/s r/oldhand" --root /x hook prompt', True),
             ('"C:/A B/oldhand.exe" --root C:/x hook stop', True),
             ("echo oldhand hook stop", False),
             ("my-oldhand hook stop", False),

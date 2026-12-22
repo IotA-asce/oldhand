@@ -138,8 +138,9 @@ Running it again changes nothing that is already in place.
 
 ### Commands without an archive
 
-Commands that read an archive exit 1 and create nothing when the resolved root
-has none, instead of reporting that nothing was found. An archive with an empty
+Commands that read an archive, and `new`, exit 1 and create nothing when the
+resolved root has none, instead of reporting that nothing was found or starting
+a second archive by accident. An archive with an empty
 `memory/` is still an archive.
 
 ## Project-local harness setup

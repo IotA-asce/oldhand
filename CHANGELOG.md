@@ -13,12 +13,13 @@ released versions.
 - `oldhand quickstart` sets up memory for a project in one step: it creates or reuses an archive, connects Claude Code, and runs the installed hook with a real search to show that it works. See [docs/CLI_SPEC.md](docs/CLI_SPEC.md#quickstart).
 - Automatic search in Claude Code. `oldhand hook prompt` searches with each message and returns at most three notes that share its subject. `quickstart` installs it.
 - `oldhand setup --project DIR` chooses the project that receives the files.
+- `python -m oldhand` works, as does `python /path/to/oldhand` for a source checkout.
 - `validate` and `rebuild` warn when a record still holds the template text from `oldhand new`.
 
 ### Changed
 
 - `oldhand setup` writes to the current project instead of the archive folder, where the agent never saw the files. `oldhand --root DIR setup` without `--project` still writes to `DIR`.
-- Commands that read an archive now exit 1 with setup instructions when there is none. They used to report no results, exit 0, and create `.oldhand/` and `metrics/` in the current folder.
+- Commands that read an archive, and `new`, now exit 1 with setup instructions when there is none. Reads used to report no results, exit 0, and create `.oldhand/` and `metrics/` in the current folder.
 
 ### Fixed
 

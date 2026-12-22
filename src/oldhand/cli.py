@@ -811,10 +811,11 @@ def main() -> int:
         record_daily_metrics(root)
 
 
-# Commands that read an archive, and so have nothing to say without one.
+# Commands that need an existing archive. `new` is here so that a note is not
+# written to a second archive nobody searches.
 _NEEDS_ARCHIVE = frozenset({
     "backlinks", "collections", "conflicts", "context", "doctor", "dream", "dream-status",
-    "eval", "list", "obsidian", "rebuild", "search", "show", "stats", "topics", "usage",
+    "eval", "list", "new", "obsidian", "rebuild", "search", "show", "stats", "topics", "usage",
     "validate",
 })
 

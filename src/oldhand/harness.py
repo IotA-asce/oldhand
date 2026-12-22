@@ -153,9 +153,10 @@ def _plan_marked_file(
 
 _WORD = r'(?:"(?:[^"\\]|\\.)*"|[^\s"]+)'
 # The commands Oldhand writes: the portable `oldhand hook ...`, and the pinned
-# form with a full path to the executable and `--root`.
+# form with full paths, either to the `oldhand` script or to Python and this
+# package, and `--root`.
 _CLAUDE_HOOK_RE = re.compile(
-    rf'^(?P<exe>{_WORD})(?P<module> -m oldhand\.cli)?(?: --root {_WORD})? hook '
+    rf'^(?P<exe>{_WORD})(?: (?P<package>(?!--root |hook ){_WORD}))?(?: --root {_WORD})? hook '
     r'(?:session-start|post-tool|stop|prompt)\b'
 )
 
@@ -166,8 +167,15 @@ def _claude_hook_match(entry: Any) -> re.Match[str] | None:
     match = _CLAUDE_HOOK_RE.match(entry["command"].strip())
     if match is None:
         return None
-    name = match["exe"].strip('"').replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return match if match["module"] or name in ("oldhand", "oldhand.exe") else None
+
+    def name(word: str) -> str:
+        return word.strip('"').replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+    if match["package"]:
+        ours = name(match["exe"]).startswith(("python", "pypy")) and name(match["package"]) == "oldhand"
+    else:
+        ours = name(match["exe"]) in ("oldhand", "oldhand.exe")
+    return match if ours else None
 
 
 def _is_oldhand_claude_hook(entry: Any) -> bool:
@@ -194,7 +202,9 @@ def pinned_command(archive: Path) -> str:
     if script.stem.lower() == "oldhand" and script.is_file():
         command = shell_word(script.as_posix())
     else:
-        command = f"{shell_word(Path(sys.executable).as_posix())} -m oldhand.cli"
+        # A path, not `-m`: a source launcher sets PYTHONPATH, which hooks lack.
+        package = Path(__file__).resolve().parent.as_posix()
+        command = f"{shell_word(Path(sys.executable).as_posix())} {shell_word(package)}"
     return f"{command} --root {shell_word(archive.as_posix())}"
 
 
@@ -318,10 +328,8 @@ def _plan_antigravity_hooks(
     root: Path,
     *,
     undo: bool,
-    archive: Path | None = None,
 ) -> tuple[bool, tuple[Path, str, str, bool] | None]:
     target = root / ".agents" / "hooks.json"
-    command = pinned_command(archive) if archive else "oldhand"
     if not _safe_setup_path(root, target):
         return False, None
     exists = target.exists()
@@ -350,7 +358,7 @@ def _plan_antigravity_hooks(
         "SessionStart": [
             {
                 "type": "command",
-                "command": f"{command} hook session-start --harness antigravity",
+                "command": "oldhand hook session-start --harness antigravity",
                 "timeout": 5,
             }
         ],
@@ -360,7 +368,7 @@ def _plan_antigravity_hooks(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": f"{command} hook post-tool --harness antigravity",
+                        "command": "oldhand hook post-tool --harness antigravity",
                         "timeout": 5,
                     }
                 ],
@@ -369,7 +377,7 @@ def _plan_antigravity_hooks(
         "Stop": [
             {
                 "type": "command",
-                "command": f"{command} hook stop --harness antigravity",
+                "command": "oldhand hook stop --harness antigravity",
                 "timeout": 5,
             }
         ],
@@ -457,7 +465,7 @@ def plan_setup(root: Path, harness: str, *, undo: bool = False, active: bool = F
                 plans.append(c_plan)
 
         elif harness == "antigravity":
-            ok_h, h_plan = _plan_antigravity_hooks(root, undo=undo, archive=archive)
+            ok_h, h_plan = _plan_antigravity_hooks(root, undo=undo)
             if not ok_h or h_plan is None:
                 return None
             if h_plan[1] != h_plan[2] or active:

@@ -14,7 +14,8 @@ import sys
 
 from .authoring import init_archive
 from .harness import (
-    SetupPlan, keep_out_of_git, new_record, pinned_command, plan_setup, write_setup,
+    SetupPlan, _is_oldhand_claude_hook, keep_out_of_git, new_record, pinned_command, plan_setup, shell_word,
+    write_setup,
 )
 from .indexing import rebuild
 from .recall import prompt_matches
@@ -141,9 +142,13 @@ def _installed_prompt_hook(project: Path) -> str | None:
     try:
         settings = json.loads(
             (project / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
-        return settings["hooks"]["UserPromptSubmit"][-1]["hooks"][-1]["command"]
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
-        return None
+        for group in settings["hooks"]["UserPromptSubmit"]:
+            for hook in group["hooks"]:
+                if _is_oldhand_claude_hook(hook):
+                    return hook["command"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
 
 
 def _hook_finds(project: Path, question: str, record_id: str) -> tuple[bool, str]:
@@ -151,7 +156,8 @@ def _hook_finds(project: Path, question: str, record_id: str) -> tuple[bool, str
     command = _installed_prompt_hook(project)
     if not command:
         return False, "the search hook is missing from .claude/settings.local.json"
-    env = {k: v for k, v in os.environ.items() if k not in ("OLDHAND_ROOT", "LORE_ROOT")}
+    env = {k: v for k, v in os.environ.items() 
+           if k not in ("OLDHAND_ROOT", "LORE_ROOT", "PYTHONPATH")}
     # cmd.exe is not what runs hooks on Windows, so skip the shell there.
     argv = shlex.split(command) if os.name == "nt" else command
     try:
@@ -163,6 +169,16 @@ def _hook_finds(project: Path, question: str, record_id: str) -> tuple[bool, str
     if done.returncode == 0 and f"[{record_id}]" in done.stdout:
         return True, ""
     return False, (done.stderr or done.stdout or f"exit {done.returncode}").strip()
+
+
+def _needs_root_variable(project: Path, archive: Path) -> bool:
+    """Whether plain `oldhand` typed in the project would use another archive."""
+    before = Path.cwd()
+    try:
+        os.chdir(project)
+        return workspace_root(None) != archive
+    finally:
+        os.chdir(before)
 
 
 def _shown(path: Path, project: Path) -> str:
@@ -242,5 +258,8 @@ def quickstart(archive_arg: str | None, project_arg: str | None, yes: bool = Fal
         return 1
     print(f"\nWorking. Asked \"{question}\" and the automatic search found it.")
     print("Next: start a new Claude Code session in this project and ask it something.")
+    if _needs_root_variable(project, archive):
+        print("Before using oldhand in your own terminal here, point it at this archive:\n"
+              f"  export OLDHAND_ROOT={shell_word(archive.as_posix())}")
     print("To undo: oldhand setup claude --undo --apply (your notes stay).")
     return 0

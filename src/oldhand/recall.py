@@ -15,6 +15,9 @@ from .indexing import ensure_db
 from .search import _term_stem_key, search
 
 MAX_TERMS = 14
+# People paste whole logs. The question is near the start, and the hook must not
+# hold up the message.
+MAX_CHARS = 4000
 MAX_MATCHES = 3
 # A match must cover this much of the message's meaning. Terms are weighted by
 # how rare they are in the archive, and terms the archive has never seen count
@@ -48,11 +51,13 @@ _TAGGED_BLOCK = re.compile(r"<([a-z][\w-]*)\b[^>]*>.*?</\1>", re.S | re.I)
 
 def prompt_terms(prompt: str) -> list[str]:
     """Subject words of a message, or [] when it is not something to search."""
-    text = prompt.strip()
+    text = prompt[:MAX_CHARS].strip()
     # Slash commands and harness notifications are not questions.
     if not text or text[0] in "/!#" or text.startswith("[SYSTEM"):
         return []
-    text = _TAGGED_BLOCK.sub(" ", text)
+    text = _TAGGED_BLOCK.sub(" ", text).strip()
+    if len(prompt) > MAX_CHARS and text.startswith("<"):
+        return []  # a tagged block too long to see the end of
     text = re.sub(r"https?://\S+", " ", text).replace("'", "").replace("\u2019", "")
     terms: dict[str, None] = {}
     for raw in re.findall(r"[^\W_][\w.-]*", text):
@@ -90,7 +95,7 @@ def prompt_matches(root: Path, prompt: str) -> list[dict[str, Any]]:
                           log=False, json_output=True)
             term_records, total = _term_records(root, terms)
         hits = json.loads(out.getvalue())["results"] if code == 0 else []
-    except Exception:
+    except (Exception, SystemExit):
         return []
     weights = {t: math.log(1 + (total + 1) / (len(term_records[t]) + 0.5)) for t in terms}
     needed = MIN_WEIGHT_SHARE * sum(weights.values())

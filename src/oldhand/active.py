@@ -271,7 +271,7 @@ def hook_prompt(
         if isinstance(prompt, str) and discover_collections(root):
             hits = prompt_matches(root, prompt)
             context = render_matches(hits, agent_command(root)) if hits else ""
-    except Exception:
+    except (Exception, SystemExit):
         hits, context = [], ""
     if harness == "claude":
         print(json.dumps({"hookSpecificOutput": {
