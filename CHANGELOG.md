@@ -15,8 +15,8 @@ released versions.
 
 ### Changed
 
-- `oldhand search --expand` and `oldhand context --expand` also follow `related_to`, which they used to ignore.
 - `oldhand backlinks` includes mentions, with type `mentions`.
+- `oldhand usage` counts linked notes listed after searches, and how many were opened that no recent search had returned.
 
 ## [0.10.0b2] - 2026-12-22
 

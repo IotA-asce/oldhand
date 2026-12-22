@@ -143,8 +143,8 @@ def mention_edges(con: sqlite3.Connection, record_id: str,
 
 
 def linked_notes(con: sqlite3.Connection, result_ids: list[str], *,
-                 collection: str | None = None,
-                 limit: int = MAX_LINKED) -> list[dict[str, str]]:
+                 collection: str | None = None, limit: int = MAX_LINKED,
+                 skills: bool = True) -> list[dict[str, str]]:
     """Active records one link away from the results and not among them.
 
     Best result first, then declared relations before mentions. `direction` is
@@ -153,6 +153,9 @@ def linked_notes(con: sqlite3.Connection, result_ids: list[str], *,
     if not result_ids:
         return []
     known = _Catalogue(con)
+    skipped = set() if skills else {str(r[0]) for r in con.execute(
+        """SELECT et.entry_id FROM entry_topics et JOIN topics t ON t.id = et.topic_id
+           WHERE t.topic_key = 'skill'""")}
     found: dict[str, dict[str, str]] = {}
     for result_id in result_ids:
         edges = [(str(r["relation_type"]), str(r["target_entry_id"]), "outgoing")
@@ -170,7 +173,8 @@ def linked_notes(con: sqlite3.Connection, result_ids: list[str], *,
         edges += [(MENTION, rid, "incoming") for rid in sorted(incoming)]
         for relation, rid, direction in edges:
             row = known.rows.get(rid)
-            if (row is None or rid in found or rid in result_ids or not known.active(rid)
+            if (row is None or rid in found or rid in result_ids or rid in skipped
+                    or not known.active(rid)
                     or (collection and row["collection_name"] != collection)):
                 continue
             found[rid] = {

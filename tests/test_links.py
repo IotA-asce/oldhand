@@ -167,13 +167,13 @@ class LinksTest(unittest.TestCase):
             [(n["id"], n["relation"], n["direction"]) for n in json.loads(out)["linked_notes"]],
             [("retry_limit", "supersedes", "incoming")])
 
-    def test_expand_follows_related_to_both_ways(self):
-        self.write("retry_limit", "Payment retries", "The payment gateway limit.",
-                   relations="{related_to: [worker_delay]}")
-        self.write("worker_delay", "Worker delay", "Each worker waits.")
-        for query, other in (("payment gateway", "worker_delay"), ("worker waits", "retry_limit")):
-            _, out, _ = self.run_cli("search", query, "--expand", "--json")
-            self.assertIn(other, [r["id"] for r in json.loads(out)["results"]])
+    def test_opening_a_linked_note_is_counted(self):
+        self.payments()
+        self.run_cli("search", "payment gateway")
+        self.run_cli("show", "queue_backoff")
+        self.run_cli("show", "retry_limit")
+        self.assertIn("linked notes listed: 2 (1 opened that search had not returned)",
+                      self.run_cli("usage")[1])
 
     def test_backlinks_include_mentions(self):
         self.payments()
@@ -249,6 +249,9 @@ class LinksTest(unittest.TestCase):
         self.assertIn('Linked: Worker delay doubles [queue_backoff], named in '
                       '"Payment retries stop at three"', text)
         self.assertEqual(prompt_links(self.root / "absent", hits), [])
+        self.write("queue_backoff", "Worker delay doubles", "Each worker waits twice as long.",
+                   topics=("skill",))
+        self.assertEqual([n["id"] for n in prompt_links(self.root, hits)], ["ban_incident"])
         self.assertTrue(callable(active.prompt_links))
 
 

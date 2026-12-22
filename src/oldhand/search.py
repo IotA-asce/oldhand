@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from .constants import (
+    ATTRIBUTION_WINDOW_SECONDS,
     BM25_MINMAX_BLEND,
     BM25_SATURATION_K,
     DURABILITY_BOOST,
@@ -277,7 +278,7 @@ def _expand_active_neighbors(
     filter_tail: tuple[Any, ...],
     exclude_expired: bool,
 ) -> list[tuple[float, bool, Any, dict[str, str]]]:
-    """Return 1-hop active caused_by/depends_on/related_to neighbors scaled by GRAPH_EXPAND_DECAY."""
+    """Return 1-hop active caused_by/depends_on neighbors scaled by GRAPH_EXPAND_DECAY."""
     neighbor_best: dict[str, tuple[float, bool, Any, dict[str, str]]] = {}
     for parent_score, _hard, parent_row in seeds:
         pid = str(parent_row["id"])
@@ -287,20 +288,18 @@ def _expand_active_neighbors(
                 JOIN entries e ON e.id = r.target_entry_id
                 JOIN collections c ON c.id = e.collection_id
                 WHERE r.source_entry_id = ?
-                  AND r.relation_type IN ('caused_by', 'depends_on', 'related_to')
+                  AND r.relation_type IN ('caused_by', 'depends_on')
                   {status_clause} {collection_clause} {type_clause}
                   {importance_clause} {topic_clause}""",
             (pid, *filter_tail),
         ).fetchall()
         in_neighbors = con.execute(
-            f"""SELECT e.*, c.name AS collection_name,
-                       CASE r.relation_type WHEN 'caused_by' THEN 'caused_by_reverse'
-                            ELSE r.relation_type END AS via_rel
+            f"""SELECT e.*, c.name AS collection_name, 'caused_by_reverse' AS via_rel
                 FROM relations r
                 JOIN entries e ON e.id = r.source_entry_id
                 JOIN collections c ON c.id = e.collection_id
                 WHERE r.target_entry_id = ?
-                  AND r.relation_type IN ('caused_by', 'related_to')
+                  AND r.relation_type = 'caused_by'
                   {status_clause} {collection_clause} {type_clause}
                   {importance_clause} {topic_clause}""",
             (pid, *filter_tail),
@@ -798,6 +797,7 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
         event_id = new_event_id() if log else None
         truncated = False
         included_ids: list[str] = []
+        shown_links: list[dict[str, str]] = []
 
         if json_output:
             all_results = []
@@ -849,8 +849,8 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 rendered = json.dumps(payload, ensure_ascii=False, indent=2)
                 included_ids = [str(item["id"]) for item in all_results]
                 if links:
-                    payload["linked_notes"] = linked_notes(
-                        con, included_ids, collection=collection)
+                    shown_links = linked_notes(con, included_ids, collection=collection)
+                    payload["linked_notes"] = shown_links
                     rendered = json.dumps(payload, ensure_ascii=False, indent=2)
             else:
                 kept: list[dict[str, Any]] = []
@@ -929,11 +929,11 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 included_ids = [str(item["id"]) for item in kept]
                 if links and included_ids and not truncated:
                     fitted = json.loads(rendered)
-                    fitted["linked_notes"] = linked_notes(
-                        con, included_ids, collection=collection)
+                    found = linked_notes(con, included_ids, collection=collection)
+                    fitted["linked_notes"] = found
                     with_links = _finalize_budget_json(fitted)
                     if token_estimate(with_links) <= budget:
-                        rendered = with_links
+                        rendered, shown_links = with_links, found
             print(rendered)
         else:
             rendered_blocks: list[str] = []
@@ -952,6 +952,7 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 found = linked_notes(con, included_ids, collection=collection) if links else []
                 if found:
                     rendered += f"\n{render_linked(found, included_ids)}\n"
+                    shown_links = found
                 print(rendered)
             else:
                 kept_indices: list[int] = []
@@ -1007,13 +1008,14 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                 while found:
                     with_links = f"{rendered}\n\n{render_linked(found, included_ids)}"
                     if token_estimate(with_links) <= budget:
-                        rendered = with_links
+                        rendered, shown_links = with_links, found
                         break
                     found.pop()
                 print(rendered)
         if log:
             log_retrieval(
                 root, "search", query, included_ids,
+                linked=[link["id"] for link in shown_links],
                 event_id=event_id,
                 output_tokens=token_estimate(rendered),
                 budget=budget,
@@ -1956,6 +1958,15 @@ def list_collections(root: Path, json_output: bool = False) -> int:
         con.close()
 
 
+def _event_time(event: dict[str, Any]) -> datetime:
+    """When a logged event happened; the epoch when the stamp is unusable."""
+    try:
+        parsed = datetime.fromisoformat(str(event.get("at", "")).replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.astimezone()
+    except (ValueError, OSError):
+        return datetime.fromtimestamp(0).astimezone()
+
+
 def usage(root: Path) -> int:
     """Report what retrieval actually did, from .oldhand/retrieval.jsonl.
 
@@ -1985,6 +1996,9 @@ def usage(root: Path) -> int:
     partial_shows = 0
     attributed_shows = 0
     recent_events: list[tuple[str, str, str]] = []
+    linked_shown = 0
+    linked_opened = 0
+    linked_at: dict[str, datetime] = {}
     for line in log.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -2021,6 +2035,9 @@ def usage(root: Path) -> int:
                 empty_queries.append(str(rec.get("query", "")))
             for rid in hits:
                 returned[rid] = returned.get(rid, 0) + 1
+            for rid in rec.get("linked") or []:
+                linked_shown += 1
+                linked_at[rid] = _event_time(rec)
         else:
             shows += 1
             if has_tok:
@@ -2031,6 +2048,13 @@ def usage(root: Path) -> int:
             if isinstance(from_eid, str) and from_eid:
                 attributed_shows += 1
             for rid in rec.get("returned") or []:
+                # Only notes the search itself did not return: those are the
+                # ones a link made reachable.
+                seen = linked_at.get(rid)
+                if not from_eid and seen is not None and (
+                    0 <= (_event_time(rec) - seen).total_seconds() <= ATTRIBUTION_WINDOW_SECONDS
+                ):
+                    linked_opened += 1
                 opened[rid] = opened.get(rid, 0) + 1
 
     con = ensure_db(root)
@@ -2054,6 +2078,9 @@ def usage(root: Path) -> int:
         show_notes.append(f"{attributed_shows} linked to search")
     note_suffix = f" ({', '.join(show_notes)})" if show_notes else ""
     print(f"shows: {shows}{note_suffix}")
+    if linked_shown:
+        print(f"linked notes listed: {linked_shown} ({linked_opened} opened that search "
+              "had not returned)")
     if known_token_events:
         print(
             f"rendered output: ~{search_tokens + show_tokens} tokens "

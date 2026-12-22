@@ -373,7 +373,7 @@ Default search:
 - scores section rows without duplicating parent title terms so short tangent sections do not hijack dedicated records while deep sections remain reachable;
 - weights multi-term matches by atomic query-term coordination so matching more distinct query terms outranks single-term repetition;
 - excludes `superseded`, `deprecated`, and expired (`expires_at` in the past) records unless `--history` or `--status` is specified;
-- surfaces active `contradicts` warnings and `caused_by`/`depends_on` context inline, with optional `--expand` to rank active 1-hop `caused_by`/`depends_on`/`related_to` neighbors among the results;
+- surfaces active `contradicts` warnings and `caused_by`/`depends_on` context inline, with optional `--expand` for 1-hop active causal/dependency neighbor expansion;
 - lists up to five [linked notes](#linked-notes) after the results;
 - returns ranked summaries rather than full bodies;
 - blends saturated and min-max normalized BM25 relevance, then combines it with topic, importance, risk, durability, status, and optional scope;
@@ -471,7 +471,7 @@ result. With `--json` they are in `linked_notes`, each with `id`, `title`,
 `relation`, `direction` (seen from the result) and `result_id`. Linked notes
 never change which records match or their order, and under `--budget` they
 appear only when every result fits and there is room left. `--collection`
-applies to them; other filters do not. `oldhand hook prompt` adds up to two.
+applies to them; other filters do not. `oldhand hook prompt` adds up to two, never skills.
 
 Mentions are read from the text and never stored as relations, so `conflicts`
 still reports a pair where one record only names the other. `oldhand rename`
@@ -866,7 +866,9 @@ legacy events without `output_tokens`), budgeted/truncated counts, the share of
 searches that found nothing, records never returned, and records returned but
 never opened, plus recent `event_id`s for `oldhand feedback`. A record nothing
 retrieves costs tokens to write, adds noise to every ranking afterwards, and has
-never been useful, and that is invisible from the record itself.
+never been useful, and that is invisible from the record itself. It also counts
+the linked notes listed after searches, and how many were opened within 15
+minutes although no recent search had returned them: the test of whether links help.
 
 The never-retrieved list is withheld until 50 searches have been logged.
 Before that, "nothing has returned this" mostly means "nobody has asked yet",

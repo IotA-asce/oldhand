@@ -488,7 +488,7 @@ def main() -> int:
     p_search.add_argument("--importance", choices=sorted(IMPORTANCE),
                           help="restrict to one exact importance level")
     p_search.add_argument("--expand", action="store_true",
-                          help="include 1-hop active caused_by/depends_on/related_to neighbors")
+                          help="include 1-hop active caused_by/depends_on neighbors")
     p_search.add_argument("--min-score", type=non_negative_float, default=None,
                           help="drop hits scoring below N (abstention cutoff)")
     p_search.add_argument("--min-coverage", type=unit_float, default=None,
@@ -518,7 +518,7 @@ def main() -> int:
     p_context_files.add_argument("--limit", type=positive_int, default=5)
     p_context_files.add_argument("--collection", help="restrict to one collection by name")
     p_context_files.add_argument("--expand", action="store_true",
-                                 help="include 1-hop active caused_by/depends_on/related_to neighbors")
+                                 help="include 1-hop active caused_by/depends_on neighbors")
     p_context_files.add_argument("--json", dest="json_output", action="store_true",
                                  help="emit one machine-readable JSON document")
 

@@ -796,6 +796,7 @@ def log_retrieval(
     truncated: bool = False,
     partial: bool = False,
     from_event_id: str | None = None,
+    linked: list[str] | None = None,
 ) -> str | None:
     """Append one line per retrieval to .oldhand/retrieval.jsonl.
 
@@ -822,6 +823,8 @@ def log_retrieval(
             "truncated": bool(truncated),
             "partial": bool(partial),
             "from_event_id": from_event_id,
+            # Kept apart from `returned`: these were tied to a result, not found.
+            **({"linked": linked} if linked else {}),
         }, ensure_ascii=False)
         path = root / ".oldhand" / "retrieval.jsonl"
         with archive_lock(root, "retrieval"):

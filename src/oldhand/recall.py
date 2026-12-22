@@ -133,7 +133,8 @@ def prompt_links(root: Path, hits: list[dict[str, Any]]) -> list[dict[str, str]]
     try:
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
                 closing(ensure_db(root)) as con:
-            return linked_notes(con, [str(hit["id"]) for hit in hits], limit=MAX_LINKED)
+            return linked_notes(con, [str(hit["id"]) for hit in hits],
+                                limit=MAX_LINKED, skills=False)
     except (Exception, SystemExit):
         return []
 
