@@ -17,9 +17,10 @@ oldhand --root examples/sample-project search "config defaults" --min-coverage 0
 ```
 
 Run these examples from the repository root. The synthetic record explains
-why staging must supply a complete configuration. Use `oldhand init PATH`
-for a fresh archive and set `OLDHAND_ROOT` to its path. See [installation
-options](INSTALL.md) for the source launcher.
+why staging must supply a complete configuration. For your own project, run
+`oldhand quickstart` inside it: it creates the archive, connects Claude Code and
+checks that a search works. See [installation options](INSTALL.md) for other
+agents and the source launcher.
 
 ---
 
@@ -166,8 +167,9 @@ one archive.
 
 ## Two honest caveats
 
-**Nothing makes anything search.** Retrieval depends on something choosing to
-run it. If your agent never reaches for the archive, the archive is irrelevant
+**Outside Claude Code, nothing makes anything search.** `oldhand quickstart`
+adds a hook that searches with each message you send Claude Code. In other
+agents, retrieval depends on something choosing to run it. If your agent never reaches for the archive, the archive is irrelevant
 however good its ranking is. Give it a concrete trigger rather than a
 judgement call: *search before non-trivial work, and whenever something is
 surprising or looks like it has been hit before.* Asking someone to search

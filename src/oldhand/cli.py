@@ -54,7 +54,8 @@ from .constants import (
     SCOPES,
     STATUSES,
 )
-from .workspace import workspace_root
+from .quickstart import project_dir, quickstart
+from .workspace import discover_collections, workspace_root
 from .indexing import rebuild
 from .skills import sync_skills
 from .feedback import (
@@ -82,6 +83,7 @@ from .active import (  # noqa: F401,E402
     ACTIVE_HARNESSES,
     DEFAULT_HOOK_BUDGET,
     hook_post_tool,
+    hook_prompt,
     hook_session_start,
     hook_stop,
 )
@@ -381,6 +383,13 @@ def main() -> int:
     p_init.add_argument("path")
     p_init.add_argument("--json", dest="json_output", action="store_true",
                         help="emit one machine-readable JSON document")
+    p_quick = sub.add_parser(
+        "quickstart", help="set up memory for this project in Claude Code and check it works")
+    p_quick.add_argument("--archive", metavar="DIR",
+                         help="where notes live (default: an existing archive, else this project)")
+    p_quick.add_argument("--project", metavar="DIR",
+                         help="project to connect (default: the current Git repository or folder)")
+    p_quick.add_argument("--yes", action="store_true", help="write without asking")
     p_setup = sub.add_parser("setup", help="preview a conservative harness instruction")
     p_setup.add_argument("harness", choices=("claude", "antigravity", "codex", "cursor", "opencode"))
     p_setup.add_argument("--apply", action="store_true",
@@ -390,8 +399,12 @@ def main() -> int:
     p_setup.add_argument("--active", action="store_true",
                          help="wire project-local active hooks and AutoDream workflow where supported")
 
+    p_setup.add_argument("--project", metavar="DIR",
+                         help="project that receives the files (default: the current Git "
+                              "repository or folder, or --root when that is given)")
+
     p_hook = sub.add_parser("hook", help="active-operation harness hook handlers")
-    p_hook.add_argument("event", choices=("session-start", "post-tool", "stop"))
+    p_hook.add_argument("event", choices=("session-start", "prompt", "post-tool", "stop"))
     p_hook.add_argument("--harness", choices=ACTIVE_HARNESSES, default="generic")
     p_hook.add_argument("--budget", type=positive_int, default=DEFAULT_HOOK_BUDGET,
                         help="approximate output token budget for session-start briefs")
@@ -773,7 +786,17 @@ def main() -> int:
         return 0
     if args.command == "init":
         return init_archive(Path(args.path), args.json_output)
+    if args.command == "quickstart":
+        return quickstart(args.archive or args.root, args.project, args.yes)
     root = workspace_root(args.root)
+    if args.command in _NEEDS_ARCHIVE and not (root / "memory").is_dir() \
+            and not discover_collections(root):
+        # Answering "nothing found" would hide that nothing was searched, and
+        # building an index here would litter an unrelated folder.
+        print(f"No Oldhand archive at {root}.\n"
+              "To set one up, run `oldhand quickstart` in your project. To use an existing "
+              "one, pass --root DIR or set OLDHAND_ROOT.", file=sys.stderr)
+        return 1
     # `setup` must be a true preview by default; recording daily metrics would
     # make its dry-run mutate the archive.
     if args.command in (None, "selftest", "setup", "hook", "conv"):
@@ -788,16 +811,33 @@ def main() -> int:
         record_daily_metrics(root)
 
 
+# Commands that read an archive, and so have nothing to say without one.
+_NEEDS_ARCHIVE = frozenset({
+    "backlinks", "collections", "conflicts", "context", "doctor", "dream", "dream-status",
+    "eval", "list", "obsidian", "rebuild", "search", "show", "stats", "topics", "usage",
+    "validate",
+})
+
+
 def _dispatch(args, root: Path) -> int:
     if args.command == "rebuild":
         return rebuild(root, strict=args.strict, profile=args.profile)
     if args.command == "setup":
-        return setup_harness(root, args.harness, args.apply, args.undo, active=args.active)
+        if args.root and not args.project:
+            return setup_harness(root, args.harness, args.apply, args.undo, active=args.active)
+        project = project_dir(args.project)
+        if project is None:
+            return 1
+        archive = root if root != project and discover_collections(root) else None
+        return setup_harness(project, args.harness, args.apply, args.undo,
+                             active=args.active, archive=archive)
     if args.command == "hook":
         if args.event == "session-start":
             return hook_session_start(
                 root, harness=args.harness, budget=args.budget, json_output=args.json_output,
             )
+        if args.event == "prompt":
+            return hook_prompt(root, harness=args.harness, json_output=args.json_output)
         if args.event == "post-tool":
             return hook_post_tool(root, harness=args.harness, json_output=args.json_output)
         return hook_stop(root, harness=args.harness, json_output=args.json_output)

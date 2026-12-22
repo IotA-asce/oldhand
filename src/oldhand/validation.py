@@ -16,6 +16,8 @@ from .constants import (
     RISKS,
     SCOPES,
     STATUSES,
+    UNFILLED_KNOWLEDGE,
+    UNFILLED_SUMMARY,
 )
 from .workspace import discover_collections, display_path
 from .records import parse_expires_at, parse_record, record_files
@@ -41,6 +43,12 @@ def _check_record_hygiene(root: Path, r: dict[str, Any], warnings: list[str]) ->
     body = str(r.get("body", ""))
     summary = str(r.get("summary", ""))
     full_text = f"{summary}\n{body}"
+
+    unfilled = [name for name, template, text in (
+        ("Summary", UNFILLED_SUMMARY, summary), ("Knowledge", UNFILLED_KNOWLEDGE, body),
+    ) if " ".join(template.split()) in " ".join(text.split())]
+    if unfilled:
+        warnings.append(f"{rel}: {' and '.join(unfilled)} still holds the template text; fill it in")
 
     for label, pat in _SECRET_PATTERNS:
         if pat.search(full_text):

@@ -212,6 +212,14 @@ SLUG_STRIP_RE = re.compile(r"[^a-z0-9]+")
 RECORD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 
+# Text `oldhand new` writes where the author still has to supply knowledge.
+UNFILLED_SUMMARY = "One or two sentences a future agent can rank on."
+UNFILLED_KNOWLEDGE = (
+    "What a future engineer or agent needs to know. Leave out anything that code,\n"
+    "Git, tests, or current documentation already preserve cheaply."
+)
+
+
 SETUP_START = "<!-- oldhand:setup:start -->"
 
 

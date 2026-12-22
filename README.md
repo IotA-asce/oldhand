@@ -89,9 +89,18 @@ python3 -B docs/make_demo_svg.py    # redraw the image from its output
 
 ```bash
 pipx install oldhand==0.10.0b1     # or: pip install --upgrade --pre oldhand
-oldhand init ~/knowledge
-export OLDHAND_ROOT=~/knowledge
+cd my-project
+oldhand quickstart
 ```
+
+`quickstart` lists the files it will write and asks first. It creates the
+archive in your project, connects Claude Code to it, then runs a real search
+through the installed hook to show that it works. From the next session, Claude
+Code searches your notes with every message you send and sees the few that fit.
+Nothing is written to your shell profile or your global Claude settings.
+
+To keep one archive for several projects, run
+`oldhand quickstart --archive ~/knowledge` in each of them.
 
 > This is a **beta** (`0.10.0b1`), so `pip` needs `--pre` unless you pin the
 > version.
@@ -100,11 +109,9 @@ Python 3.10+ on Windows, macOS, and Linux. No account, server, API key, model,
 or network connection for core use. See
 [INSTALL.md](https://github.com/IotA-asce/oldhand/blob/main/INSTALL.md).
 
-Point your agent at the archive, then make the first memory:
+Then make the first memory:
 
 ```bash
-oldhand setup claude          # also: antigravity, codex, cursor, opencode (active wiring varies by harness)
-
 oldhand new \
   --id config-replacement-semantics \
   --title "Config files replace instead of merge" \
@@ -116,9 +123,10 @@ oldhand new \
 oldhand search "why did one new setting remove the old ones"
 ```
 
-`oldhand setup` prints the change it would make and writes nothing without
-`--apply`. `oldhand init PATH` refuses to overwrite an existing `memory/`
-directory. See [INSTALL.md](https://github.com/IotA-asce/oldhand/blob/main/INSTALL.md) for a from-source install, shell
+Using Antigravity, Codex, Cursor or OpenCode? Run `oldhand init ~/knowledge`,
+`export OLDHAND_ROOT=~/knowledge`, then `oldhand setup <harness>` in your
+project. `setup` writes nothing without `--apply`. Automatic search is for
+Claude Code only. See [INSTALL.md](https://github.com/IotA-asce/oldhand/blob/main/INSTALL.md) for a from-source install, shell
 profile setup, and uninstalling.
 
 ## Why not just log everything?
@@ -369,7 +377,9 @@ Passing `--active --apply` opts in to project-scoped active operation:
 
 - **`claude`** creates `.claude/rules/oldhand.md`, merges lifecycle hooks into
   `.claude/settings.json` while preserving user hooks/permissions, and installs
-  `.claude/commands/oldhand-dream.md`.
+  `.claude/commands/oldhand-dream.md`. For automatic search too, use
+  `oldhand quickstart`, which keeps its hooks in your personal
+  `.claude/settings.local.json`.
 - **`antigravity`** creates `.agents/rules/oldhand.md`, merges `oldhand-active`
   into `.agents/hooks.json` while preserving existing hook groups, and installs
   `.agents/skills/oldhand-dream/SKILL.md`.
@@ -491,7 +501,7 @@ and skipped so one bad note cannot take retrieval offline.
 
 | Intent | Commands |
 |---|---|
-| Begin and wire | `init`, `guide`, `setup`, `validate`, `rebuild`, `selftest` |
+| Begin and wire | `quickstart`, `init`, `guide`, `setup`, `validate`, `rebuild`, `selftest` |
 | Discover | `collections`, `topics`, `list`, `stats` |
 | Retrieve | `search`, `show`, `context`, `backlinks` |
 | Create and classify | `new`, `sync-skills`, `topic`, `anchor`, `classify`, `rename` |

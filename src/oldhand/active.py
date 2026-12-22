@@ -9,8 +9,11 @@ import sys
 from typing import Any
 
 from .dream import evaluate_dream_gate, sessions_log_path
+from .harness import agent_command
+from .quickstart import has_notes
+from .recall import prompt_matches, render_matches
 from .search import _collect_context_matches, top_critical_invariants
-from .workspace import archive_lock
+from .workspace import archive_lock, discover_collections
 
 
 ACTIVE_HARNESSES = ("claude", "antigravity", "generic")
@@ -182,8 +185,23 @@ def hook_session_start(
                 f"- {item['id']} [{item['importance']}|invariant]: {item['title']}"
             )
 
+    if _is_archive_root(root):
+        command = agent_command(root)
+        if command != "oldhand":
+            lines.insert(0, f"To reach this project's Oldhand archive, run `{command}` "
+                            "wherever instructions say `oldhand`.")
+
     pending = int(gate.get("pending_proposals", 0))
-    if pending > 0:
+    if _is_archive_root(root) and not has_notes(root):
+        lines.append(
+            "Oldhand keeps this project's engineering notes and has none yet. When you find "
+            "out something that would be expensive to find out again, offer to save it: "
+            "`oldhand new`, fill in the file, then `oldhand rebuild`. "
+            "Advice: `oldhand guide writing`."
+        )
+    elif not has_notes(root, at_least=2):
+        pass  # one note gives AutoDream nothing to compare
+    elif pending > 0:
         lines.append(
             f"Oldhand AutoDream: {pending} pending proposal(s). Inspect with `oldhand dream-status`."
         )
@@ -233,6 +251,38 @@ def hook_session_start(
     else:
         if brief:
             print(brief)
+    return 0
+
+
+def hook_prompt(
+    root: Path,
+    *,
+    harness: str = "generic",
+    json_output: bool = False,
+) -> int:
+    """Search with the message a person just sent and hand over the best notes.
+
+    Always returns 0: a nonzero status can block the person's message.
+    """
+    context = ""
+    hits: list[dict[str, Any]] = []
+    try:
+        prompt = _read_hook_stdin().get("prompt")
+        if isinstance(prompt, str) and discover_collections(root):
+            hits = prompt_matches(root, prompt)
+            context = render_matches(hits, agent_command(root)) if hits else ""
+    except Exception:
+        hits, context = [], ""
+    if harness == "claude":
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "additionalContext": context,
+        }} if context else {}, ensure_ascii=False))
+    elif json_output:
+        print(json.dumps({"event": "prompt", "harness": harness,
+                          "matches": [hit["id"] for hit in hits],
+                          "context": context}, ensure_ascii=False, indent=2))
+    elif context:
+        print(context)
     return 0
 
 
@@ -320,7 +370,8 @@ def hook_stop(
     }
     if _is_archive_root(root):
         try:
-            gate = evaluate_dream_gate(root)
+            if has_notes(root, at_least=2):
+                gate = evaluate_dream_gate(root)
         except Exception:
             pass
 

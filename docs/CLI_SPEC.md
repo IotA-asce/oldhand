@@ -21,9 +21,10 @@ stderr; the Windows default code page may not represent memory content.
 ```bash
 oldhand --version
 oldhand guide [writing|vocabulary|importance|lifecycle|exclusions]
+oldhand quickstart [--archive DIR] [--project DIR] [--yes]
 oldhand init <path> [--json]
-oldhand setup <claude|antigravity|codex|cursor|opencode> [--active] [--undo] [--apply]
-oldhand hook <session-start|post-tool|stop> [--harness <claude|antigravity|generic>] [--budget N] [--json]
+oldhand setup <claude|antigravity|codex|cursor|opencode> [--project DIR] [--active] [--undo] [--apply]
+oldhand hook <session-start|prompt|post-tool|stop> [--harness <claude|antigravity|generic>] [--budget N] [--json]
 oldhand dream [--if-due] [--force] [--auto-apply] [--stale-days N] [--max-proposals N] [--cooldown-hours H] [--min-sessions N] [--json]
 oldhand dream-status [--json]
 oldhand dream-apply <proposal-id> [--mark-done] [--json]
@@ -108,6 +109,39 @@ Use topic `procedure` or a title starting with `Procedure:` and provide a
 concrete `## Verification` section. These warnings neither redact data nor
 block validation by themselves.
 
+A record that still holds the template text written by `oldhand new` is reported
+as a warning by `validate` and `rebuild`.
+
+## Quickstart
+
+`oldhand quickstart` takes a project from an installed package to working memory
+in Claude Code.
+
+1. **Project:** `--project`, else the Git root of the current folder, else the
+   current folder. The home folder is refused, because `~/.claude/` there is
+   configuration for every project.
+2. **Archive:** `--archive` (or the global `--root`), else `OLDHAND_ROOT` or
+   `LORE_ROOT`, else the nearest folder at or above the project that already
+   holds Oldhand notes, else a new `memory/` in the project. An unrelated
+   `memory/` folder is refused.
+3. It lists the files it will write and asks. Without a terminal it writes
+   nothing unless `--yes` is given.
+4. It creates the archive if needed, with one low-importance starter note that
+   you can delete, and applies the same files as `setup claude --active`, with
+   pinned hooks (see below).
+5. It runs the saved prompt hook command and checks that a note comes back. If
+   not, it says why and exits 1.
+
+In a Git repository, `.claude/settings.local.json`, `.oldhand/` and
+`metrics/daily.jsonl` are added to `.git/info/exclude` unless already ignored.
+Running it again changes nothing that is already in place.
+
+### Commands without an archive
+
+Commands that read an archive exit 1 and create nothing when the resolved root
+has none, instead of reporting that nothing was found. An archive with an empty
+`memory/` is still an archive.
+
 ## Project-local harness setup
 
 `oldhand setup` writes no files by default. It prints the exact unified diff for
@@ -140,19 +174,40 @@ not provision credentials, MCP servers or user-level configuration.
 - `codex` and `opencode` update only an already-existing root `AGENTS.md`;
   Oldhand will not create or overwrite that shared instruction file.
 
-All targets must remain inside the resolved `--root`; symlink escapes,
+The files go into `--project`, else the current Git repository or folder. When
+`--root` is given without `--project`, they go into that root.
+
+If the archive is not the project itself, or `quickstart` is used, Claude hooks
+are **pinned**: they use the full path of the running Oldhand and `--root`, so
+they do not depend on `PATH` or `OLDHAND_ROOT`. Pinned hooks go in the personal
+`.claude/settings.local.json` and include the `prompt` hook. Otherwise hooks go
+in the shareable `.claude/settings.json`, without the `prompt` hook: an older
+Oldhand on a teammate's machine would reject that event with status 2, and
+Claude Code blocks the message when that happens. Setup keeps hooks in only one
+of the two files. For other harnesses with a separate archive, set
+`OLDHAND_ROOT` where the agent runs.
+
+All targets must remain inside the project; symlink escapes,
 non-regular files, conflicting dedicated files, and malformed ownership
 markers are refused. These are instruction hints, not an enforcement boundary.
 
 ## Active operation hooks and AutoDream consolidation
 
-`oldhand hook <session-start|post-tool|stop>` provides lightweight, zero-LLM lifecycle
+`oldhand hook <session-start|prompt|post-tool|stop>` provides lightweight, zero-LLM lifecycle
 hooks for active harness operation:
 
 - `session-start` logs a local event in `.oldhand/sessions.jsonl`, gathers git-diff
   context matches plus fallback critical/high-risk invariants inside `--budget`, adds
   pending/due AutoDream notices, and emits harness-native JSON (`claude`,
   `antigravity`) or plain/JSON output (`generic`).
+- `session-start` also says how to save the first note when the archive has none,
+  and gives the full command to use when plain `oldhand` would reach a different
+  archive. AutoDream notices wait until there are two notes.
+- `prompt` searches with the message a person just sent and returns at most three
+  notes as context. A note needs two of the message's subject words in its title,
+  summary or topics, and must cover half of the message's weight, where words that
+  are rare in the archive weigh more. Slash commands, notifications, skill records
+  and unfilled records are skipped. It writes to no log and always exits 0.
 - `post-tool` quietly logs repo-relative file touches and tool friction errors from
   stdin payloads without writing to `.oldhand/retrieval.jsonl` or `metrics/daily.jsonl`.
 - `stop` records turn completion and checks the AutoDream trigger gate, honoring

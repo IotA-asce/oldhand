@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -27,9 +29,11 @@ from .constants import (
     SETUP_START,
     SLUG_STRIP_RE,
     TYPE_DIRS,
+    UNFILLED_KNOWLEDGE,
+    UNFILLED_SUMMARY,
     yaml,
 )
-from .workspace import _atomic_write, archive_lock, collection_name, discover_collections, display_path
+from .workspace import _atomic_write, archive_lock, collection_name, discover_collections, display_path, workspace_root
 from .records import normalize_anchors, parse_expires_at, record_files
 from .validation import validate_records
 from .indexing import rebuild
@@ -147,20 +151,63 @@ def _plan_marked_file(
     return True, (target, before, after, delete_target)
 
 
+_WORD = r'(?:"(?:[^"\\]|\\.)*"|[^\s"]+)'
+# The commands Oldhand writes: the portable `oldhand hook ...`, and the pinned
+# form with a full path to the executable and `--root`.
+_CLAUDE_HOOK_RE = re.compile(
+    rf'^(?P<exe>{_WORD})(?P<module> -m oldhand\.cli)?(?: --root {_WORD})? hook '
+    r'(?:session-start|post-tool|stop|prompt)\b'
+)
+
+
+def _claude_hook_match(entry: Any) -> re.Match[str] | None:
+    if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
+        return None
+    match = _CLAUDE_HOOK_RE.match(entry["command"].strip())
+    if match is None:
+        return None
+    name = match["exe"].strip('"').replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return match if match["module"] or name in ("oldhand", "oldhand.exe") else None
+
+
 def _is_oldhand_claude_hook(entry: Any) -> bool:
-    return (
-        isinstance(entry, dict)
-        and isinstance(entry.get("command"), str)
-        and entry["command"].strip().startswith("oldhand hook ")
-    )
+    return _claude_hook_match(entry) is not None
+
+
+def shell_word(value: str) -> str:
+    """Quote one word for the POSIX-style shell that runs harness hooks."""
+    if re.fullmatch(r"[\w./:+,@%=~-]+", value):
+        return value
+    return '"' + re.sub(r'([\\"$`])', r"\\\1", value) + '"'
+
+
+def pinned_command(archive: Path) -> str:
+    """This installation and this archive, needing no PATH or OLDHAND_ROOT.
+
+    It must be the running installation: another `oldhand` on PATH may be older
+    and not know the hook, and Claude Code blocks the message when a prompt
+    hook exits with argparse's status 2.
+    """
+    script = Path(os.path.abspath(sys.argv[0]))
+    if os.name == "nt" and script.suffix.lower() != ".exe":
+        script = script.with_name(script.name + ".exe")
+    if script.stem.lower() == "oldhand" and script.is_file():
+        command = shell_word(script.as_posix())
+    else:
+        command = f"{shell_word(Path(sys.executable).as_posix())} -m oldhand.cli"
+    return f"{command} --root {shell_word(archive.as_posix())}"
 
 
 def _plan_claude_settings(
     root: Path,
     *,
     undo: bool,
+    name: str = "settings.json",
+    archive: Path | None = None,
 ) -> tuple[bool, tuple[Path, str, str, bool] | None]:
-    target = root / ".claude" / "settings.json"
+    """Plan one Claude settings file. `archive` pins hooks to it, for the
+    personal settings.local.json; without it the hooks are portable."""
+    target = root / ".claude" / name
     if not _safe_setup_path(root, target):
         return False, None
     exists = target.exists()
@@ -190,11 +237,17 @@ def _plan_claude_settings(
         print(f"Refusing non-object `hooks` field in {target}.", file=sys.stderr)
         return False, None
 
-    desired_specs = (
-        ("SessionStart", None, "oldhand hook session-start --harness claude"),
-        ("PostToolUse", "*", "oldhand hook post-tool --harness claude"),
-        ("Stop", None, "oldhand hook stop --harness claude"),
-    )
+    command = pinned_command(archive) if archive else "oldhand"
+    desired_specs = [
+        ("SessionStart", None, f"{command} hook session-start --harness claude"),
+        ("PostToolUse", "*", f"{command} hook post-tool --harness claude"),
+        ("Stop", None, f"{command} hook stop --harness claude"),
+    ]
+    # Never in the shared file: a teammate's older Oldhand would reject the
+    # event with status 2, and Claude Code would block every message they send.
+    if archive:
+        desired_specs.append(
+            ("UserPromptSubmit", None, f"{command} hook prompt --harness claude"))
 
     updated = json.loads(json.dumps(data))
     hooks_obj = updated.get("hooks")
@@ -265,8 +318,10 @@ def _plan_antigravity_hooks(
     root: Path,
     *,
     undo: bool,
+    archive: Path | None = None,
 ) -> tuple[bool, tuple[Path, str, str, bool] | None]:
     target = root / ".agents" / "hooks.json"
+    command = pinned_command(archive) if archive else "oldhand"
     if not _safe_setup_path(root, target):
         return False, None
     exists = target.exists()
@@ -295,7 +350,7 @@ def _plan_antigravity_hooks(
         "SessionStart": [
             {
                 "type": "command",
-                "command": "oldhand hook session-start --harness antigravity",
+                "command": f"{command} hook session-start --harness antigravity",
                 "timeout": 5,
             }
         ],
@@ -305,7 +360,7 @@ def _plan_antigravity_hooks(
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "oldhand hook post-tool --harness antigravity",
+                        "command": f"{command} hook post-tool --harness antigravity",
                         "timeout": 5,
                     }
                 ],
@@ -314,7 +369,7 @@ def _plan_antigravity_hooks(
         "Stop": [
             {
                 "type": "command",
-                "command": "oldhand hook stop --harness antigravity",
+                "command": f"{command} hook stop --harness antigravity",
                 "timeout": 5,
             }
         ],
@@ -337,23 +392,37 @@ def _plan_antigravity_hooks(
     return True, (target, before, after, False)
 
 
-def setup_harness(root: Path, harness: str, apply: bool = False,
-                  undo: bool = False, active: bool = False) -> int:
-    """Preview or apply a minimal, owned harness instruction change.
+def agent_command(archive: Path) -> str:
+    """What an agent should type here to reach this archive.
 
-    Without `--active`, this writes only the conservative owned guidance rule/block
-    after previewing a diff.  With `--active`, it also configures project-scoped
-    lifecycle hooks and the AutoDream workflow command/skill for supported harnesses.
+    Plain `oldhand` when it resolves to the same archive. Otherwise the pinned
+    command: Claude Code keeps an OLDHAND_ROOT the user already exports, so a
+    value written to project settings cannot be relied on to redirect it.
     """
-    root = root.resolve()
+    if shutil.which("oldhand") and workspace_root(None) == archive.resolve():
+        return "oldhand"
+    return pinned_command(archive)
+
+
+SetupPlan = tuple[Path, str, str, bool]
+
+
+def plan_setup(root: Path, harness: str, *, undo: bool = False, active: bool = False,
+               archive: Path | None = None) -> list[SetupPlan] | None:
+    """Work out every file change without writing. None means setup is refused.
+
+    `root` is the project that receives the files. Pass `archive` when an agent
+    working there would not find the archive by itself; hooks are then pinned to
+    it, and for Claude they go in the personal settings.local.json.
+    """
     target, prefix, requires_existing = _setup_target(root, harness)
     if requires_existing and not target.exists():
         if not _safe_setup_path(root, target):
-            return 1
+            return None
         print(f"{harness} uses a repository AGENTS.md. None exists at {root}; "
               "Oldhand will not create one. Add the Oldhand guidance manually or create "
               "AGENTS.md for your own project instructions first.", file=sys.stderr)
-        return 1
+        return None
 
     rule_guidance = SETUP_ACTIVE_GUIDANCE if (active and not undo) else SETUP_GUIDANCE
     plans: list[tuple[Path, str, str, bool]] = []
@@ -362,16 +431,20 @@ def setup_harness(root: Path, harness: str, apply: bool = False,
         root, target, prefix, requires_existing, rule_guidance, undo=undo,
     )
     if not ok or main_plan is None:
-        return 1
+        return None
     plans.append(main_plan)
 
     if active or undo:
         if harness == "claude":
-            ok_s, s_plan = _plan_claude_settings(root, undo=undo)
-            if not ok_s or s_plan is None:
-                return 1
-            if s_plan[1] != s_plan[2] or active:
-                plans.append(s_plan)
+            # Hooks live in one of the two files; clear them from the other.
+            for name, personal in (("settings.json", False), ("settings.local.json", True)):
+                wanted = active and not undo and personal == bool(archive)
+                ok_s, s_plan = _plan_claude_settings(
+                    root, undo=not wanted, name=name, archive=archive if personal else None)
+                if not ok_s or s_plan is None:
+                    return None
+                if s_plan[1] != s_plan[2] or wanted:
+                    plans.append(s_plan)
 
             cmd_target = root / ".claude" / "commands" / "oldhand-dream.md"
             ok_c, c_plan = _plan_marked_file(
@@ -379,14 +452,14 @@ def setup_harness(root: Path, harness: str, apply: bool = False,
                 undo=undo, missing_undo_ok=True,
             )
             if not ok_c or c_plan is None:
-                return 1
+                return None
             if c_plan[1] != c_plan[2] or active:
                 plans.append(c_plan)
 
         elif harness == "antigravity":
-            ok_h, h_plan = _plan_antigravity_hooks(root, undo=undo)
+            ok_h, h_plan = _plan_antigravity_hooks(root, undo=undo, archive=archive)
             if not ok_h or h_plan is None:
-                return 1
+                return None
             if h_plan[1] != h_plan[2] or active:
                 plans.append(h_plan)
 
@@ -402,7 +475,7 @@ def setup_harness(root: Path, harness: str, apply: bool = False,
                 undo=undo, missing_undo_ok=True,
             )
             if not ok_k or k_plan is None:
-                return 1
+                return None
             if k_plan[1] != k_plan[2] or active:
                 plans.append(k_plan)
 
@@ -418,10 +491,72 @@ def setup_harness(root: Path, harness: str, apply: bool = False,
                 undo=undo, missing_undo_ok=True,
             )
             if not ok_d or d_plan is None:
-                return 1
+                return None
             if d_plan[1] != d_plan[2] or active:
                 plans.append(d_plan)
 
+    return plans
+
+
+def write_setup(root: Path, plans: list[SetupPlan]) -> list[SetupPlan] | None:
+    """Write the changed files. Returns them, or None if one could not be written."""
+    changed = [item for item in plans if item[1] != item[2] or item[3]]
+    item_target = root
+    try:
+        for item_target, _before, after, delete_target in changed:
+            if not _safe_setup_path(root, item_target):
+                return None
+            if delete_target:
+                item_target.unlink()
+            else:
+                item_target.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write(item_target, after.encode("utf-8"))
+    except OSError as error:
+        print(f"Could not write setup target {item_target}: {error}", file=sys.stderr)
+        return None
+    if any(t.name == "settings.local.json" and not gone for t, _b, _a, gone in changed):
+        keep_out_of_git(root, [".claude/settings.local.json"])
+    return changed
+
+
+def keep_out_of_git(project: Path, paths: list[str]) -> None:
+    """Ignore personal files through .git/info/exclude, which is never committed."""
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(project), *args], capture_output=True,
+                              text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
+    try:
+        found = git("rev-parse", "--show-prefix", "--git-path", "info/exclude")
+        if found.returncode:
+            return
+        prefix, exclude_path = found.stdout.split("\n")[:2]
+        missing = [p for p in paths if git("check-ignore", "-q", p).returncode == 1]
+        if not missing:
+            return
+        exclude = Path(exclude_path)
+        exclude = exclude if exclude.is_absolute() else project / exclude
+        before = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as handle:
+            handle.write("" if not before or before.endswith("\n") else "\n")
+            handle.writelines(f"/{prefix}{p}\n" for p in missing)
+    except (OSError, ValueError) as error:
+        print(f"note: could not tell Git to ignore {', '.join(paths)}: {error}", file=sys.stderr)
+
+
+def setup_harness(root: Path, harness: str, apply: bool = False,
+                  undo: bool = False, active: bool = False,
+                  archive: Path | None = None) -> int:
+    """Preview or apply a minimal, owned harness instruction change.
+
+    Without `--active`, this writes only the conservative owned guidance rule/block
+    after previewing a diff.  With `--active`, it also configures project-scoped
+    lifecycle hooks and the AutoDream workflow command/skill for supported harnesses.
+    """
+    root = root.resolve()
+    plans = plan_setup(root, harness, undo=undo, active=active, archive=archive)
+    if plans is None:
+        return 1
+    target = plans[0][0]
     changed = [item for item in plans if item[1] != item[2] or item[3]]
     if not changed:
         if undo and not active:
@@ -437,21 +572,17 @@ def setup_harness(root: Path, harness: str, apply: bool = False,
         print("Dry run only. Re-run with --apply to write this change.")
         return 0
 
-    try:
-        for item_target, _before, after, delete_target in changed:
-            if not _safe_setup_path(root, item_target):
-                return 1
-            if delete_target:
-                item_target.unlink()
-                print(f"Removed Oldhand-owned setup file: {item_target}")
-            else:
-                item_target.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write(item_target, after.encode("utf-8"))
-                print(f"Applied Oldhand setup for {harness}: {item_target}")
-    except OSError as error:
-        print(f"Could not write setup target {item_target}: {error}", file=sys.stderr)
+    if write_setup(root, plans) is None:
         return 1
+    for item_target, _before, _after, delete_target in changed:
+        if delete_target:
+            print(f"Removed Oldhand-owned setup file: {item_target}")
+        else:
+            print(f"Applied Oldhand setup for {harness}: {item_target}")
 
+    if archive and not undo and not (active and harness == "claude"):
+        print(f"Note: this project's archive is {archive}. Set OLDHAND_ROOT to that path "
+              "wherever the agent runs, or it will not find it.")
     if active and not undo:
         if harness == "cursor":
             print(
@@ -937,11 +1068,8 @@ def new_record(root: Path, args: argparse.Namespace) -> int:
     topic_lines = yaml.safe_dump(
         topics or ["untriaged"], default_flow_style=False,
         allow_unicode=True).strip()
-    summary = args.summary or "One or two sentences a future agent can rank on."
-    knowledge = args.knowledge or (
-        "What a future engineer or agent needs to know. Leave out anything that code,\n"
-        "Git, tests, or current documentation already preserve cheaply."
-    )
+    summary = args.summary or UNFILLED_SUMMARY
+    knowledge = args.knowledge or UNFILLED_KNOWLEDGE
     verification = args.verification or "How this was established, and what was not verified."
     references = getattr(args, "references", None) or "-"
     expires_raw = getattr(args, "expires_at", None)

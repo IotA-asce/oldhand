@@ -5,8 +5,14 @@ published package in your preferred Python environment:
 
 ```bash
 python -m pip install --upgrade oldhand==0.10.0b1
-oldhand init ~/knowledge
+cd my-project
+oldhand quickstart
 ```
+
+`quickstart` sets up memory for that project in Claude Code and checks it with a
+real search. To undo it, run `oldhand setup claude --undo --apply` there; your
+notes stay. For other agents, or an archive you manage yourself, use
+`oldhand init ~/knowledge` and set `OLDHAND_ROOT` as described below.
 
 On Windows, follow the PowerShell instructions below. For an isolated console
 installation, `pipx install oldhand==0.10.0b1` also works. Version `0.6.0b3` is
