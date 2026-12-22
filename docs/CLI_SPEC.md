@@ -37,6 +37,7 @@ oldhand search "query" --collection <name> --scope <scope> --type <type> --topic
 oldhand show <id> [--section HEADING] [--budget N] [--json]
 oldhand context (--files <path>... | --git-diff) [--limit N] [--collection <name>] [--expand] [--json]
 oldhand backlinks <id> [--json]
+oldhand links [<id>] [--limit N] [--json]
 oldhand sync-skills --source <dir>... [--output skills] [--trust local|repo] [--dry-run] [--json]
 oldhand list [--history] [--type <type>] [--topic <topic>] [--status <status>] [--importance <level>] [--collection <name>] [--limit N] [--json]
 oldhand topics [--collection <name>] [--limit N] [--json]
@@ -372,7 +373,8 @@ Default search:
 - scores section rows without duplicating parent title terms so short tangent sections do not hijack dedicated records while deep sections remain reachable;
 - weights multi-term matches by atomic query-term coordination so matching more distinct query terms outranks single-term repetition;
 - excludes `superseded`, `deprecated`, and expired (`expires_at` in the past) records unless `--history` or `--status` is specified;
-- surfaces active `contradicts` warnings and `caused_by`/`depends_on` context inline, with optional `--expand` for 1-hop active causal/dependency neighbor expansion;
+- surfaces active `contradicts` warnings and `caused_by`/`depends_on` context inline, with optional `--expand` to rank active 1-hop `caused_by`/`depends_on`/`related_to` neighbors among the results;
+- lists up to five [linked notes](#linked-notes) after the results;
 - returns ranked summaries rather than full bodies;
 - blends saturated and min-max normalized BM25 relevance, then combines it with topic, importance, risk, durability, status, and optional scope;
 - gives recency no authority in v1.
@@ -450,7 +452,39 @@ commits newer than the record's `updated_at`.
 
 `backlinks <id>` inspects the record graph from both directions. It reports
 each incoming and outgoing relation with the other record's title and status;
-`--json` emits stable `incoming` and `outgoing` arrays for automation.
+`--json` emits stable `incoming` and `outgoing` arrays for automation. A record
+that names another without a relation between them appears with type `mentions`.
+
+## Linked notes
+
+A record links to another in two ways:
+
+- **a relation**, added with `oldhand relate` or `oldhand supersede`;
+- **a mention**, when its text names the other record. An id counts when it
+  contains an underscore or two hyphens, or is written as `` `code` ``. A file
+  counts when written with its folder (`memory/fixes/x.md`) or as a Markdown link.
+
+`oldhand search` lists up to five active records that are one link from the
+results and not among them. Each says how it is tied to a result: `named in
+result 2` means that result names it, and `names result 2` means it names that
+result. With `--json` they are in `linked_notes`, each with `id`, `title`,
+`relation`, `direction` (seen from the result) and `result_id`. Linked notes
+never change which records match or their order, and under `--budget` they
+appear only when every result fits and there is room left. `--collection`
+applies to them; other filters do not. `oldhand hook prompt` adds up to two.
+
+Mentions are read from the text and never stored as relations, so `conflicts`
+still reports a pair where one record only names the other. `oldhand rename`
+updates relations but not ids written in text.
+
+`oldhand links` reports how many records are linked and suggests pairs with
+similar titles, summaries and topics that nobody has linked. `oldhand links ID`
+does this for one record. It prints an `oldhand relate` command for each pair and
+writes nothing: similar wording is a hint, so read both records first. Pairs that
+may repeat or contradict each other are left to `oldhand conflicts`, because a
+relation would remove them from its report. Skills and retired records are
+skipped. `oldhand rebuild` prints up to three suggestions for records written in
+the last 30 minutes, unless more than five files changed.
 
 ## List and browse
 

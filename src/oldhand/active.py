@@ -11,7 +11,7 @@ from typing import Any
 from .dream import evaluate_dream_gate, sessions_log_path
 from .harness import agent_command
 from .quickstart import has_notes
-from .recall import prompt_matches, render_matches
+from .recall import prompt_links, prompt_matches, render_matches
 from .search import _collect_context_matches, top_critical_invariants
 from .workspace import archive_lock, discover_collections
 
@@ -270,7 +270,8 @@ def hook_prompt(
         prompt = _read_hook_stdin().get("prompt")
         if isinstance(prompt, str) and discover_collections(root):
             hits = prompt_matches(root, prompt)
-            context = render_matches(hits, agent_command(root)) if hits else ""
+            context = render_matches(
+                hits, agent_command(root), prompt_links(root, hits)) if hits else ""
     except (Exception, SystemExit):
         hits, context = [], ""
     if harness == "claude":

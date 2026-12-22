@@ -65,6 +65,7 @@ from .feedback import (
     record_feedback,
     summarize_feedback,
 )
+from .links import links_command, print_recent_suggestions
 from .search import (
     backlinks,
     context_for_files,
@@ -487,7 +488,7 @@ def main() -> int:
     p_search.add_argument("--importance", choices=sorted(IMPORTANCE),
                           help="restrict to one exact importance level")
     p_search.add_argument("--expand", action="store_true",
-                          help="include 1-hop active caused_by/depends_on neighbors")
+                          help="include 1-hop active caused_by/depends_on/related_to neighbors")
     p_search.add_argument("--min-score", type=non_negative_float, default=None,
                           help="drop hits scoring below N (abstention cutoff)")
     p_search.add_argument("--min-coverage", type=unit_float, default=None,
@@ -517,14 +518,20 @@ def main() -> int:
     p_context_files.add_argument("--limit", type=positive_int, default=5)
     p_context_files.add_argument("--collection", help="restrict to one collection by name")
     p_context_files.add_argument("--expand", action="store_true",
-                                 help="include 1-hop active caused_by/depends_on neighbors")
+                                 help="include 1-hop active caused_by/depends_on/related_to neighbors")
     p_context_files.add_argument("--json", dest="json_output", action="store_true",
                                  help="emit one machine-readable JSON document")
 
-    p_backlinks = sub.add_parser("backlinks", help="show incoming and outgoing relations")
+    p_backlinks = sub.add_parser("backlinks", help="show incoming and outgoing relations and mentions")
     p_backlinks.add_argument("id")
     p_backlinks.add_argument("--json", dest="json_output", action="store_true",
                              help="emit one machine-readable JSON document")
+
+    p_links = sub.add_parser("links", help="suggest links between similar records")
+    p_links.add_argument("id", nargs="?", help="suggest links for one record")
+    p_links.add_argument("--limit", type=positive_int, default=20)
+    p_links.add_argument("--json", dest="json_output", action="store_true",
+                         help="emit one machine-readable JSON document")
 
     p_sync_skills = sub.add_parser(
         "sync-skills",
@@ -815,14 +822,17 @@ def main() -> int:
 # written to a second archive nobody searches.
 _NEEDS_ARCHIVE = frozenset({
     "backlinks", "collections", "conflicts", "context", "doctor", "dream", "dream-status",
-    "eval", "list", "new", "obsidian", "rebuild", "search", "show", "stats", "topics", "usage",
+    "eval", "links", "list", "new", "obsidian", "rebuild", "search", "show", "stats", "topics", "usage",
     "validate",
 })
 
 
 def _dispatch(args, root: Path) -> int:
     if args.command == "rebuild":
-        return rebuild(root, strict=args.strict, profile=args.profile)
+        code = rebuild(root, strict=args.strict, profile=args.profile)
+        if code == 0:
+            print_recent_suggestions(root)
+        return code
     if args.command == "setup":
         if args.root and not args.project:
             return setup_harness(root, args.harness, args.apply, args.undo, active=args.active)
@@ -873,7 +883,7 @@ def _dispatch(args, root: Path) -> int:
                       importance=args.importance, expand=args.expand,
                       min_score=args.min_score, min_coverage=args.min_coverage,
                       budget=args.budget, profile=args.profile,
-                      strict_phrase=args.strict_phrase)
+                      strict_phrase=args.strict_phrase, links=True)
     if args.command == "show":
         return show(root, args.id, json_output=args.json_output, section=args.section,
                     budget=args.budget)
@@ -884,6 +894,8 @@ def _dispatch(args, root: Path) -> int:
         )
     if args.command == "backlinks":
         return backlinks(root, args.id, args.json_output)
+    if args.command == "links":
+        return links_command(root, args.id, args.limit, args.json_output)
     if args.command == "sync-skills":
         return sync_skills(
             root,

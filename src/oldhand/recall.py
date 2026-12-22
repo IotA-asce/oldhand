@@ -12,6 +12,7 @@ from typing import Any
 
 from .constants import QUERY_STOPWORDS, SECTION_MARKER, UNFILLED_SUMMARY
 from .indexing import ensure_db
+from .links import describe_link, linked_notes
 from .search import _term_stem_key, search
 
 MAX_TERMS = 14
@@ -19,6 +20,7 @@ MAX_TERMS = 14
 # hold up the message.
 MAX_CHARS = 4000
 MAX_MATCHES = 3
+MAX_LINKED = 2
 # A match must cover this much of the message's meaning. Terms are weighted by
 # how rare they are in the archive, and terms the archive has never seen count
 # as the rarest, so "fix the typo" does not match every note containing "fix".
@@ -126,7 +128,18 @@ def prompt_matches(root: Path, prompt: str) -> list[dict[str, Any]]:
     return [hit for hit in kept if hit["score"] >= floor][:MAX_MATCHES]
 
 
-def render_matches(hits: list[dict[str, Any]], command: str = "oldhand") -> str:
+def prompt_links(root: Path, hits: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Notes linked to the matches. Never raises: matches matter more."""
+    try:
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
+                closing(ensure_db(root)) as con:
+            return linked_notes(con, [str(hit["id"]) for hit in hits], limit=MAX_LINKED)
+    except (Exception, SystemExit):
+        return []
+
+
+def render_matches(hits: list[dict[str, Any]], command: str = "oldhand",
+                   links: list[dict[str, str]] | None = None) -> str:
     """Matches as context for an agent, labelled as notes rather than orders."""
     if not hits:
         return ""
@@ -139,5 +152,9 @@ def render_matches(hits: list[dict[str, Any]], command: str = "oldhand") -> str:
         if len(summary) > 260:
             summary = summary[:257].rstrip() + "..."
         lines.append(f"- {hit['title']} [{hit['id']}]\n  {summary}")
+    titles = {hit["id"]: hit["title"] for hit in hits}
+    for link in links or []:
+        lines.append(f"- Linked: {link['title']} [{link['id']}], "
+                     + describe_link(link, f'"{titles[link["result_id"]]}"'))
     lines.append(f"Open one that fits with `{command} show <id>`.")
     return "\n".join(lines)

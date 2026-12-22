@@ -38,6 +38,7 @@ from .constants import (
 )
 from .records import check_anchor_drift, extract_sections, is_expired
 from .workspace import display_path
+from .links import MENTION, linked_notes, mention_edges, render_linked
 from .indexing import (
     _IDENT,
     ensure_db,
@@ -276,7 +277,7 @@ def _expand_active_neighbors(
     filter_tail: tuple[Any, ...],
     exclude_expired: bool,
 ) -> list[tuple[float, bool, Any, dict[str, str]]]:
-    """Return 1-hop active caused_by/depends_on neighbors scaled by GRAPH_EXPAND_DECAY."""
+    """Return 1-hop active caused_by/depends_on/related_to neighbors scaled by GRAPH_EXPAND_DECAY."""
     neighbor_best: dict[str, tuple[float, bool, Any, dict[str, str]]] = {}
     for parent_score, _hard, parent_row in seeds:
         pid = str(parent_row["id"])
@@ -286,18 +287,20 @@ def _expand_active_neighbors(
                 JOIN entries e ON e.id = r.target_entry_id
                 JOIN collections c ON c.id = e.collection_id
                 WHERE r.source_entry_id = ?
-                  AND r.relation_type IN ('caused_by', 'depends_on')
+                  AND r.relation_type IN ('caused_by', 'depends_on', 'related_to')
                   {status_clause} {collection_clause} {type_clause}
                   {importance_clause} {topic_clause}""",
             (pid, *filter_tail),
         ).fetchall()
         in_neighbors = con.execute(
-            f"""SELECT e.*, c.name AS collection_name, 'caused_by_reverse' AS via_rel
+            f"""SELECT e.*, c.name AS collection_name,
+                       CASE r.relation_type WHEN 'caused_by' THEN 'caused_by_reverse'
+                            ELSE r.relation_type END AS via_rel
                 FROM relations r
                 JOIN entries e ON e.id = r.source_entry_id
                 JOIN collections c ON c.id = e.collection_id
                 WHERE r.target_entry_id = ?
-                  AND r.relation_type = 'caused_by'
+                  AND r.relation_type IN ('caused_by', 'related_to')
                   {status_clause} {collection_clause} {type_clause}
                   {importance_clause} {topic_clause}""",
             (pid, *filter_tail),
@@ -528,8 +531,11 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
            budget: int | None = None, min_score: float | None = None,
            min_coverage: float | None = None,
            profile: str | None = None,
-           strict_phrase: bool = False) -> int:
+           strict_phrase: bool = False, links: bool = False) -> int:
     """Ranked search. `log=False` for internal callers.
+
+    `links` adds the notes linked to the results after them. It never changes
+    which records match, their order, or what fits in a budget.
 
     The retrieval log answers which records real work retrieves. `doctor` and
     `eval` issue hundreds of searches between them, and recording those would
@@ -842,6 +848,10 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                     payload["event_id"] = event_id
                 rendered = json.dumps(payload, ensure_ascii=False, indent=2)
                 included_ids = [str(item["id"]) for item in all_results]
+                if links:
+                    payload["linked_notes"] = linked_notes(
+                        con, included_ids, collection=collection)
+                    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
             else:
                 kept: list[dict[str, Any]] = []
                 for idx in range(len(all_results), 0, -1):
@@ -917,6 +927,13 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                             minimal_search["event_id"] = event_id
                         rendered = _finalize_budget_json(minimal_search)
                 included_ids = [str(item["id"]) for item in kept]
+                if links and included_ids and not truncated:
+                    fitted = json.loads(rendered)
+                    fitted["linked_notes"] = linked_notes(
+                        con, included_ids, collection=collection)
+                    with_links = _finalize_budget_json(fitted)
+                    if token_estimate(with_links) <= budget:
+                        rendered = with_links
             print(rendered)
         else:
             rendered_blocks: list[str] = []
@@ -932,6 +949,9 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
             if budget is None:
                 rendered = "\n\n".join(rendered_blocks) + "\n"
                 included_ids = [str(r["id"]) for _, _, r, _ in final_ranked]
+                found = linked_notes(con, included_ids, collection=collection) if links else []
+                if found:
+                    rendered += f"\n{render_linked(found, included_ids)}\n"
                 print(rendered)
             else:
                 kept_indices: list[int] = []
@@ -982,6 +1002,14 @@ def search(root: Path, query: str, history: bool, limit: int, scope: str | None,
                         )
                 rendered = chosen_text
                 included_ids = [str(final_ranked[idx][2]["id"]) for idx in kept_indices]
+                found = (linked_notes(con, included_ids, collection=collection)
+                         if links and included_ids and not truncated else [])
+                while found:
+                    with_links = f"{rendered}\n\n{render_linked(found, included_ids)}"
+                    if token_estimate(with_links) <= budget:
+                        rendered = with_links
+                        break
+                    found.pop()
                 print(rendered)
         if log:
             log_retrieval(
@@ -1808,6 +1836,14 @@ def backlinks(root: Path, record_id: str, json_output: bool = False) -> int:
                WHERE r.source_entry_id=? ORDER BY r.relation_type, e.id""",
             (record_id,),
         ).fetchall()]
+        # Naming a record in the text is a link too, unless a relation already
+        # joins the two in that direction.
+        named, named_by = mention_edges(con, record_id)
+        for edges, ids in ((incoming, named_by), (outgoing, named)):
+            for other in sorted(ids - {edge["id"] for edge in edges}):
+                row = con.execute(
+                    "SELECT id, title, status FROM entries WHERE id=?", (other,)).fetchone()
+                edges.append({"type": MENTION, **dict(row)})
         payload = {
             "id": record_id, "title": record["title"],
             "incoming": incoming, "outgoing": outgoing,

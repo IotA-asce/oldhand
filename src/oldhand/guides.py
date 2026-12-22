@@ -12,7 +12,9 @@ Write the Summary for the future question: state the finding and its consequence
 not a date, branch name or list of work performed. In Knowledge, explain the scope,
 evidence, affected behavior and limits. In Verification, name the actual checks
 and results; distinguish observed behavior from inference. Add source references
-without copying credentials or confidential payloads. Review the generated skeleton
+without copying credentials or confidential payloads. When another record matters
+here, name its id in the text: search then shows the two together. Run oldhand
+links for more pairs worth comparing. Review the generated skeleton
 before treating it as established knowledge. Run oldhand validate after edits.
 """,
     "vocabulary": """Use the words a future searcher will know

@@ -8,6 +8,16 @@ released versions.
 
 ## [Unreleased]
 
+### Added
+
+- Linked notes. A record that names another record's id or file is now linked to it, with no `relate` command needed. `oldhand search` lists up to five linked notes after its results, and automatic search in Claude Code adds up to two. Matches and their order are unchanged. See [docs/CLI_SPEC.md](docs/CLI_SPEC.md#linked-notes).
+- `oldhand links` suggests links between similar records and prints the command to accept each one. It never writes a link itself. `oldhand rebuild` makes the same suggestions for records you just wrote.
+
+### Changed
+
+- `oldhand search --expand` and `oldhand context --expand` also follow `related_to`, which they used to ignore.
+- `oldhand backlinks` includes mentions, with type `mentions`.
+
 ## [0.10.0b2] - 2026-12-22
 
 ### Added

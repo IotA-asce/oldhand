@@ -184,9 +184,12 @@ oldhand search "gateway retries" --type decision --importance high --json
 oldhand context --git-diff                     # or: --files src/gateway.py
 oldhand show gateway-retry-policy --section "Knowledge > Timeout bounds" --budget 300
 oldhand backlinks gateway-retry-policy
+oldhand links                                  # suggest links between similar notes
 ```
 
-Search returns ranked summaries first (with exact-phrase, identifier, and optional graph expansion) and accepts `--budget N` so an agent stays within an explicit output budget. `oldhand context` surfaces records anchored or relevant to touched files, `show --section` extracts individual subtrees without loading an entire long note, and `backlinks` exposes typed incoming and outgoing relations. Type, topic, collection, status, and importance filters run before ranking.
+Search returns ranked summaries first (with exact-phrase, identifier, and optional graph expansion) and accepts `--budget N` so an agent stays within an explicit output budget. `oldhand context` surfaces records anchored or relevant to touched files, `show --section` extracts individual subtrees without loading an entire long note, and `backlinks` exposes incoming and outgoing links. Type, topic, collection, status, and importance filters run before ranking.
+
+Name another note's id in your text and the two are linked. Search lists linked notes below its results, so a note that uses different words can still be found. See [linked notes](https://github.com/IotA-asce/oldhand/blob/main/docs/CLI_SPEC.md#linked-notes).
 
 ### Write for the future question
 
@@ -511,7 +514,7 @@ and skipped so one bad note cannot take retrieval offline.
 |---|---|
 | Begin and wire | `quickstart`, `init`, `guide`, `setup`, `validate`, `rebuild`, `selftest` |
 | Discover | `collections`, `topics`, `list`, `stats` |
-| Retrieve | `search`, `show`, `context`, `backlinks` |
+| Retrieve | `search`, `show`, `context`, `backlinks`, `links` |
 | Create and classify | `new`, `sync-skills`, `topic`, `anchor`, `classify`, `rename` |
 | Connect and retire | `relate`, `unrelate`, `status`, `supersede`, `compact` |
 | Active & AutoDream | `hook`, `dream`, `dream-status`, `dream-apply`, `dream-reject` |
