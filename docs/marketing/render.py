@@ -33,7 +33,7 @@ def start(n, label, headline, sub):
     line(630, 52, f"0{n}  /  {label}", 17, cyan, mono=True)
     line(50, 137, headline, 45, ink, True)
     line(52, 183, sub, 23, muted)
-    line(52, 762, "OLDHAND   /   0.10.0b2", 16, muted, mono=True)
+    line(52, 762, "OLDHAND   /   0.10.0b3", 16, muted, mono=True)
 
 
 def save(name, file, footer):

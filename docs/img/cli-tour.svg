@@ -7,7 +7,7 @@
 <text x="630" y="52" fill="#62dbe6" font-family="Menlo, monospace" font-size="17" font-weight="400">03  /  TERMINAL SESSION</text>
 <text x="50" y="137" fill="#edf3fa" font-family="Arial, sans-serif" font-size="45" font-weight="700">Find the rule. Replay the investigation.</text>
 <text x="52" y="183" fill="#a8b9cc" font-family="Arial, sans-serif" font-size="23" font-weight="400">Synthetic config example   /   Selected lines from the local CLI</text>
-<text x="52" y="762" fill="#a8b9cc" font-family="Menlo, monospace" font-size="16" font-weight="400">OLDHAND   /   0.10.0b2</text>
+<text x="52" y="762" fill="#a8b9cc" font-family="Menlo, monospace" font-size="16" font-weight="400">OLDHAND   /   0.10.0b3</text>
 <rect x="50" y="223" width="900" height="491" rx="14" fill="#090f16" stroke="#273548"/>
 <text x="78" y="281" fill="#69e3a2" font-family="Menlo, monospace" font-size="19" font-weight="400">$ oldhand search &quot;config defaults&quot; --min-coverage 0.5 --limit 1</text>
 <text x="78" y="317" fill="#edf3fa" font-family="Menlo, monospace" font-size="13.535353535353535" font-weight="400">1. [CRITICAL | current | verified] ! Synthetic example: environment configuration replaces defaults</text>

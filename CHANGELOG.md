@@ -8,6 +8,8 @@ released versions.
 
 ## [Unreleased]
 
+## [0.10.0b3] - 2026-12-23
+
 ### Added
 
 - Linked notes. A record that names another record's id or file is now linked to it, with no `relate` command needed. `oldhand search` lists up to five linked notes after its results, and automatic search in Claude Code adds up to two. Matches and their order are unchanged. See [docs/CLI_SPEC.md](docs/CLI_SPEC.md#linked-notes).

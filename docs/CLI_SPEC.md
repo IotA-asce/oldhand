@@ -7,7 +7,7 @@ interface when the console script is not on PATH.
 ## Install
 
 ```bash
-python -m pip install --upgrade oldhand==0.10.0b2
+python -m pip install --upgrade oldhand==0.10.0b3
 ```
 
 For source development, run `python -m pip install -e .` from the checkout.

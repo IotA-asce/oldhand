@@ -11,7 +11,7 @@ comes up, and retires it when it stops being true.
 ## Five minutes
 
 ```bash
-python -m pip install oldhand==0.10.0b2
+python -m pip install oldhand==0.10.0b3
 oldhand --root examples/sample-project rebuild
 oldhand --root examples/sample-project search "config defaults" --min-coverage 0.5
 ```

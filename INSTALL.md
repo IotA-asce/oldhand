@@ -4,7 +4,7 @@ Oldhand runs on Windows, macOS, and Linux with Python 3.10 or newer. Install the
 published package in your preferred Python environment:
 
 ```bash
-python -m pip install --upgrade oldhand==0.10.0b2
+python -m pip install --upgrade oldhand==0.10.0b3
 cd my-project
 oldhand quickstart
 ```
@@ -15,7 +15,7 @@ notes stay. For other agents, or an archive you manage yourself, use
 `oldhand init ~/knowledge` and set `OLDHAND_ROOT` as described below.
 
 On Windows, follow the PowerShell instructions below. For an isolated console
-installation, `pipx install oldhand==0.10.0b2` also works. Version `0.6.0b3` is
+installation, `pipx install oldhand==0.10.0b3` also works. Version `0.6.0b3` is
 the first release with required Windows CI and native wheel-install checks.
 
 ## Optional source-checkout launcher
@@ -100,7 +100,7 @@ entry point, Unicode paths and records, JSON output, and Obsidian navigation.
 WSL is not required. Install Python 3.10 or newer, then use PowerShell:
 
 ```powershell
-py -3 -m pip install --user --upgrade oldhand==0.10.0b2
+py -3 -m pip install --user --upgrade oldhand==0.10.0b3
 py -3 -m oldhand.cli init "$env:USERPROFILE\knowledge"
 $env:OLDHAND_ROOT = "$env:USERPROFILE\knowledge"
 [Environment]::SetEnvironmentVariable("OLDHAND_ROOT", $env:OLDHAND_ROOT, "User")
